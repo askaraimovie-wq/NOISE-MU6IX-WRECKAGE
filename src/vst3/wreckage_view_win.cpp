@@ -431,8 +431,8 @@ void WreckageWinView::drawHeader(const ThemePalette& th) {
     rt_->DrawRectangle(D2D1::RectF(14, 14, 52, 54), brush_, 1.5f);
     drawText(L"N6", 14, 14, 38, 40, contrastText(th.border), 16.0f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    drawText(L"WRECKAGE", 58, 12, 168, 44, th.textPrimary, 24.5f, true);
-    drawText(L"v" WRECKAGE_VERSION_STR, 224, 34, 44, 18, th.textPrimary, 9.2f, true);
+    drawText(L"WRECKAGE", 58, 12, 166, 44, th.textPrimary, 30.0f, true);
+    drawText(L"v" WRECKAGE_VERSION_STR, 222, 34, 46, 18, th.textPrimary, 9.5f, true);
 
     // Cascading Preset Box with left down-arrow (272..486) + right < > buttons (486..530)
     brush_->SetColor(toD2D(th.panelBg));

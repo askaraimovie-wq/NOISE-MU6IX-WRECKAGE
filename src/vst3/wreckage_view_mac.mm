@@ -523,8 +523,8 @@ void WreckageMacView::drawHeader(void* ctxV, const ThemePalette& th) {
     cgStrokeRect(ctx, 14, 14, 38, 40, th.accent, 1.5f);
     drawText("N6", 14, 14, 38, 40, contrastTextMac(th.border), 16.0f, true, 1);
 
-    drawText("WRECKAGE", 58, 12, 168, 44, th.textPrimary, 25.0f, true, 0);
-    drawText("v" WRECKAGE_VERSION_STR, 224, 34, 44, 18, th.textPrimary, 9.2f, true, 0);
+    drawText("WRECKAGE", 58, 12, 174, 44, th.textPrimary, 29.0f, true, 0);
+    drawText("v" WRECKAGE_VERSION_STR, 222, 34, 46, 18, th.textPrimary, 9.5f, true, 0);
 
     cgFillRect(ctx, 272, 12, 258, 44, th.panelBg);
     cgStrokeRect(ctx, 272, 12, 258, 44, browserOpen_ ? th.accent : th.border, 1.5f);
