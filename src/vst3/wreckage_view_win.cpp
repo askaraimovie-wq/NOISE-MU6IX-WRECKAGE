@@ -1802,6 +1802,19 @@ void WreckageWinView::drawSettingsOverlay(const ThemePalette& th) {
 }
 
 
+LRESULT CALLBACK WreckageWinView::editSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    WreckageWinView* self = reinterpret_cast<WreckageWinView*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    if (!self) return DefWindowProcW(hwnd, msg, wParam, lParam);
+    WNDPROC orig = self->origEditProc_;
+    if (msg == WM_GETDLGCODE) return DLGC_WANTALLKEYS;
+    if (msg == WM_KEYDOWN) {
+        if (wParam == VK_RETURN) { self->commitInlineRename(); return 0; }
+        if (wParam == VK_ESCAPE) { self->cancelInlineRename(); return 0; }
+    }
+    if (msg == WM_CHAR && (wParam == L'\r' || wParam == 27)) return 0;
+    return orig ? CallWindowProcW(orig, hwnd, msg, wParam, lParam) : DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 void WreckageWinView::startInlineRename() {
     if (!hwnd_ || renameEdit_) return;
     renamingSlot_ = selectedSlot_;
