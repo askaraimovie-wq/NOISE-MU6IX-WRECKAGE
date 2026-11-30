@@ -6,14 +6,15 @@
 #include "wreckage_nm6_pack.h"
 #include "wreckage_dsp.h"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <locale>
 #include <memory>
 #include <mutex>
-#include <locale>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -27,8 +28,7 @@ struct MultiMicSample {
     float endNorm     = 1.0f;
     float fadeInNorm  = 0.0f;
     float fadeOutNorm = 0.0f;
-    float velMin      = 0.0f;
-    float velMax      = 1.0f;
+    float normGain    = 1.0f; // Non-destructive Auto-Normalize multiplier (-1 dB target)
 
     bool hasMic(MicBus m) const {
         auto idx = static_cast<size_t>(m);
@@ -49,9 +49,113 @@ struct MultiMicSample {
     }
 };
 
+// User's Custom 4-Phase Hybrid Zero-Collision Round Robin State (0 heap allocs!)
+// N == 1 -> 0
+// N == 2 -> 0, 1, 0, 1...
+// N >= 3 -> Phase 0: Forward (0..N-1)
+//           Phase 1: Random Bag A (Boundary-guarded: first != N-1 && last != N-1)
+//           Phase 2: Reverse (N-1..0)
+//           Phase 3: Random Bag B (Boundary-guarded: first != 0 && last != 0)
+struct HybridRRState {
+    uint8_t phase = 0; // 0..3
+    uint8_t step  = 0;
+    uint8_t lastN = 0;
+    uint8_t bag[kMaxRoundRobins] = {0,1,2,3,4,5,6,7,8};
+    int lastPlayed = -1;
+
+    void reset() {
+        phase = 0;
+        step = 0;
+        lastN = 0;
+        lastPlayed = -1;
+        for (int i = 0; i < kMaxRoundRobins; ++i) bag[i] = static_cast<uint8_t>(i);
+    }
+
+    void buildGuardedBag(int n, uint8_t forbidEdgeVal, uint32_t& rng) {
+        for (int i = 0; i < n; ++i) bag[i] = static_cast<uint8_t>(i);
+        // Fisher-Yates shuffle
+        for (int i = n - 1; i > 0; --i) {
+            rng = rng * 1664525u + 1013904223u;
+            int j = static_cast<int>((rng >> 16) % static_cast<uint32_t>(i + 1));
+            std::swap(bag[i], bag[j]);
+        }
+        // Boundary Guard: forbidEdgeVal must sit strictly in the interior (1 .. n-2)
+        // so both incoming AND outgoing phase transitions NEVER repeat!
+        if (n >= 3) {
+            if (bag[0] == forbidEdgeVal || bag[n - 1] == forbidEdgeVal) {
+                int pos = (bag[0] == forbidEdgeVal) ? 0 : (n - 1);
+                rng = rng * 1664525u + 1013904223u;
+                int mid = 1 + static_cast<int>((rng >> 16) % static_cast<uint32_t>(n - 2));
+                std::swap(bag[pos], bag[mid]);
+            }
+        }
+    }
+
+    int next(int n, uint32_t& rng) {
+        if (n <= 1) { lastPlayed = 0; return 0; }
+        if (n == 2) {
+            int pick = (lastPlayed == 0) ? 1 : 0;
+            lastPlayed = pick;
+            return pick;
+        }
+        if (n != static_cast<int>(lastN)) {
+            phase = 0;
+            step = 0;
+            lastN = static_cast<uint8_t>(n);
+        }
+
+        if (step == 0) {
+            if (phase == 1) buildGuardedBag(n, static_cast<uint8_t>(n - 1), rng);
+            else if (phase == 3) buildGuardedBag(n, 0, rng);
+        }
+
+        int pick = 0;
+        if (phase == 0)      pick = static_cast<int>(step);
+        else if (phase == 1) pick = static_cast<int>(bag[step]);
+        else if (phase == 2) pick = (n - 1) - static_cast<int>(step);
+        else                 pick = static_cast<int>(bag[step]);
+
+        // Absolute zero-repeat safety net
+        if (pick == lastPlayed) pick = (pick + 1) % n;
+
+        ++step;
+        if (static_cast<int>(step) >= n) {
+            step = 0;
+            phase = static_cast<uint8_t>((phase + 1) & 3);
+        }
+        lastPlayed = pick;
+        return pick;
+    }
+};
+
 struct VelocityLayer {
     std::vector<MultiMicSample> rrs; // Max kMaxRoundRobins (9) per velocity layer
-    int lastRRIdx = -1;
+    HybridRRState rrState;
+};
+
+struct SlotPerfConfig {
+    // Visual 3-Handle Velocity Curve + MIDI/Voice Cancel
+    float velCurveMin  = 0.0f;  // 0.0 .. 0.90
+    float velCurveMax  = 1.0f;  // 0.10 .. 1.0
+    float velCurveBend = 0.0f;  // -1.0 (soft/log) .. +1.0 (hard/exp)
+    bool  useMidiVel   = true;  // true = MIDI Velocity, false = CC# ModWheel/Expr
+    int   ccNumber     = 1;     // 1 = ModWheel, 11 = Expression
+    bool  voiceCancel  = false; // Cuts previous active voices of THIS slot (5ms fade)
+
+    // Per-Key Performance Engine
+    bool     perfOn           = false;
+    PerfMode perfMode         = PerfMode::Flam;
+    int      perfLengthIdx    = 2;     // CRESC/SWELL: 0=1/4, 1=1/2, 2=1/1, 3=2/1 | REPEAT: 0=2,1=3,2=4,3=6,4=8,5=16
+    float    perfRate         = 0.50f; // 0..1 (CRESC/SWELL/FLAM/ROLL rate; REPEAT maps to 1/4..1/32)
+    float    perfAmt          = 0.55f; // 0..1
+    int      perfRollSource   = 0;     // 0=VELOCITY, 1=MODWHEEL, 2=EXPRESSION
+    bool     perfRepeatLoop   = false;
+    int      perfRepeatAccent = 1;     // 0=OFF, 1=UP, 2=DOWN, 3=FIRST, 4=LAST
+    bool     perfRepeatRamp   = false; // Accent curve invert/ramp toggle
+
+    // Humanize
+    float randTime = 0.0f; // 0..1 -> 0..25 ms
+    float randVel  = 0.0f; // 0..1 -> +/- 0..25%
 };
 
 struct SlotConfig {
@@ -65,22 +169,34 @@ struct SlotConfig {
     float toneLowDb = 0.0f;
     float toneHighDb = 0.0f;
     float attackMs = 0.0f;
-    float releaseMs = 4000.0f;
+    float releaseMs = 4000.0f; // >= 3500 ms = FULL
 
     // Per-Key Fake RR & Fake Velocity (Fake Mic stays Global)
     bool fakeRR  = false;
     bool fakeVel = false;
 
-    bool oneShot = true;
-    int chokeGroup = 0;
+    // Reverse, Mute, Solo
     bool reverse = false;
-    bool purged = false;
+    bool muted   = false;
+    bool soloed  = false;
+
+    // Per-Key Tempo-Synced Loop
+    LoopMode loopMode     = LoopMode::Off;
+    int      syncBarIdx   = 1; // 0=0.5, 1=1, 2=2, 3=4, 4=8 bars
+    int      syncRateIdx  = 1; // 0=0.5x, 1=1x, 2=2x
+
+    // Option #1 Vertical Velocity Stack boundaries (1..127) & Crossfade
+    std::array<int, 3> velSplits{{36, 72, 104}};
+    bool velXfade = false;
 
     float stageX = 0.0f;
     float stageY = 0.0f;
 
-    std::array<VelocityLayer, kMaxVelLayers> velLayers; // Max 4 velocity layers
+    SlotPerfConfig perf;
+
+    std::array<VelocityLayer, kMaxVelLayers> velLayers;
     int fakeRRStep = 0;
+    int neighborStep = 0;
 
     bool hasAnySample() const {
         for (int v = 0; v < kMaxVelLayers; ++v) {
@@ -105,6 +221,23 @@ struct SlotConfig {
     }
 };
 
+struct ScheduledHit {
+    bool active = false;
+    int slotIdx = 0;
+    int midiNote = 48;
+    float vel01 = 0.9f;
+    int samplesRemaining = 0;
+};
+
+struct HeldPerfState {
+    bool active = false;
+    int slotIdx = 0;
+    int midiNote = 48;
+    float baseVel = 0.9f;
+    int stepCount = 0;
+    double samplesUntilNext = 0.0;
+};
+
 struct Voice {
     bool active = false;
     bool releasing = false;
@@ -113,10 +246,10 @@ struct Voice {
     int velLayerIndex = 0;
     int rrIndex = 0;
     int midiNote = 0;
-    int chokeGroup = 0;
     bool reverse = false;
-    bool oneShot = true;
+    bool isMono = false;
     bool unitPitch = true;
+    LoopMode loopMode = LoopMode::Off;
 
     std::array<std::shared_ptr<AudioBuffer>, 4> micBufs;
     std::shared_ptr<AudioBuffer> primaryBuf;
@@ -131,26 +264,39 @@ struct Voice {
     double fadeOutFrames = 0.0;
     double pitchRatio = 1.0;
 
-    float velGain = 1.0f;
-    float slotGain = 1.0f;
-    float baseGain = 1.0f; // velGain * slotGain
-    float panL = 0.707f, panR = 0.707f;
+    // Transient-safe pitch-preserving BPM-Sync Loop state
+    int    syncNumSlices = 8;
+    int    syncCurSlice = 0;
+    double syncSliceLenSrc = 0.0;
+    double syncSliceLenHost = 0.0;
+    double syncSliceClock = 0.0;
+    double syncPrevPlayPos = 0.0;
+    float  syncXfade = 1.0f;
+    float  syncXfadeInc = 0.01f;
+
+    float baseGain = 1.0f; // velGain * slotGain * normGain * rrMicroGain * xfadeGain
+    float panL = 0.70710678f, panR = 0.70710678f;
     float stageDepth = 0.0f;
+    bool  stageEnabled = true;
 
     float envVal = 0.0f;
     float attackInc = 1.0f;
-    float releaseMul = 0.999f; // Exponential percussion decay multiplier
-    double releaseStartFrame = 0.0;
+    float releaseMul = 0.999f;
+    double releaseStartFrame = 1e12;
     double elapsedHostSamples = 0.0;
     float chokeFade = 1.0f;
     float chokeDec = 0.004f;
 
     Biquad formantL, formantR;
+    Biquad rrShelfL, rrShelfR;
     Biquad velLpfL, velLpfR;
+    Biquad velCrackL, velCrackR;
     Biquad stageLpfL, stageLpfR;
     Biquad toneLowL, toneLowR, toneHiL, toneHiR;
     bool useFormant = false;
+    bool useRrShelf = false;
     bool useVelLpf = false;
+    bool useVelCrack = false;
     bool useStageLpf = false;
     bool useToneEq = false;
     float velDrive = 0.0f;
@@ -166,10 +312,17 @@ struct Voice {
 };
 
 struct EngineParams {
-    float busGain[4]   = { 1.0f, 1.0f, 1.0f, 1.0f }; // 1.0f = 0.0 dB default
+    float busGain[4]   = { 1.0f, 1.0f, 1.0f, 1.0f };
     bool  busBypass[4] = { false, true, true, true };
 
     bool  globalFakeMic = false;
+    bool  stageOn       = true;
+    bool  lockFx        = false;
+    bool  globalRR      = true;
+    bool  globalVelRand = false;
+
+    float midiModWheel   = 0.85f; // CC#1 (0..1)
+    float midiExpression = 1.00f; // CC#11 (0..1)
 
     MasterFxParams fx;
     VelocityCurve velCurve = VelocityCurve::Linear;
@@ -200,10 +353,17 @@ public:
         ensureScratch(2048);
     }
 
+    void setHostTempo(double bpm) {
+        if (std::isfinite(bpm) && bpm >= 30.0 && bpm <= 300.0) {
+            hostBpm_.store(bpm, std::memory_order_relaxed);
+        }
+    }
+    double hostTempo() const { return hostBpm_.load(std::memory_order_relaxed); }
+
     void resetSlotDefaultsLocked(SlotConfig& s) {
         for (int vl = 0; vl < kMaxVelLayers; ++vl) {
             s.velLayers[vl].rrs.clear();
-            s.velLayers[vl].lastRRIdx = -1;
+            s.velLayers[vl].rrState.reset();
         }
         s.name = "EMPTY";
         s.hasCustomColor = false;
@@ -218,16 +378,24 @@ public:
         s.releaseMs = 4000.0f;
         s.fakeRR = false;
         s.fakeVel = false;
-        s.oneShot = true;
-        s.chokeGroup = 0;
         s.reverse = false;
-        s.purged = false;
+        s.muted = false;
+        s.soloed = false;
+        s.loopMode = LoopMode::Off;
+        s.syncBarIdx = 1;
+        s.syncRateIdx = 1;
+        s.velSplits = {36, 72, 104};
+        s.velXfade = false;
+        s.perf = SlotPerfConfig{};
         s.fakeRRStep = 0;
+        s.neighborStep = 0;
     }
 
     void resetKit() {
         std::lock_guard<std::mutex> lock(stateMutex_);
         for (auto& v : voices_) v.active = false;
+        for (auto& sh : schedHits_) sh.active = false;
+        for (auto& hp : heldPerfs_) hp.active = false;
         for (int i = 0; i < kTotalSlots; ++i) {
             resetSlotDefaultsLocked(slots_[i]);
         }
@@ -240,6 +408,8 @@ public:
         for (auto& v : voices_) {
             if (v.active && v.slotIndex == idx) v.active = false;
         }
+        for (auto& sh : schedHits_) if (sh.active && sh.slotIdx == idx) sh.active = false;
+        for (auto& hp : heldPerfs_) if (hp.active && hp.slotIdx == idx) hp.active = false;
         resetSlotDefaultsLocked(slot(idx));
         recalcRamBytesLocked();
     }
@@ -254,7 +424,7 @@ public:
         auto& rrs = s.velLayers[vl].rrs;
         if (rrIdx >= 0 && rrIdx < static_cast<int>(rrs.size())) {
             rrs.erase(rrs.begin() + rrIdx);
-            s.velLayers[vl].lastRRIdx = -1;
+            s.velLayers[vl].rrState.reset();
             if (!s.hasAnySample()) {
                 s.name = "EMPTY";
                 s.hasCustomColor = false;
@@ -263,6 +433,88 @@ public:
             }
             recalcRamBytesLocked();
         }
+    }
+
+    // Auto-Sort all samples in a slot across V1..V4 by RMS loudness (Soft -> Max)
+    bool autoSortVelocityLayers(int slotIdx) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        auto& s = slot(slotIdx);
+        std::vector<MultiMicSample> all;
+        for (int vl = 0; vl < kMaxVelLayers; ++vl) {
+            for (auto& it : s.velLayers[vl].rrs) {
+                if (it.realMicCount() > 0) all.push_back(std::move(it));
+            }
+            s.velLayers[vl].rrs.clear();
+            s.velLayers[vl].rrState.reset();
+        }
+        if (all.empty()) return false;
+
+        std::sort(all.begin(), all.end(), [](const MultiMicSample& a, const MultiMicSample& b) {
+            auto pa = a.primarySource();
+            auto pb = b.primarySource();
+            float ra = pa ? pa->rmsLevel : 0.0f;
+            float rb = pb ? pb->rmsLevel : 0.0f;
+            return ra < rb;
+        });
+
+        size_t n = all.size();
+        if (n <= static_cast<size_t>(kMaxVelLayers)) {
+            for (size_t i = 0; i < n; ++i) {
+                s.velLayers[i].rrs.push_back(std::move(all[i]));
+            }
+        } else {
+            for (size_t i = 0; i < n; ++i) {
+                int bucket = std::clamp(static_cast<int>((i * kMaxVelLayers) / n), 0, kMaxVelLayers - 1);
+                if (static_cast<int>(s.velLayers[bucket].rrs.size()) < kMaxRoundRobins) {
+                    s.velLayers[bucket].rrs.push_back(std::move(all[i]));
+                }
+            }
+        }
+        recalcRamBytesLocked();
+        return true;
+    }
+
+    bool autoTrimWave(int slotIdx, int velLayerIdx, int rrIdx) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        auto& s = slot(slotIdx);
+        int vl = std::clamp(velLayerIdx, 0, kMaxVelLayers - 1);
+        auto& rrs = s.velLayers[vl].rrs;
+        if (rrIdx < 0 || rrIdx >= static_cast<int>(rrs.size())) return false;
+        auto& it = rrs[static_cast<size_t>(rrIdx)];
+        auto prim = it.primarySource();
+        if (!prim) return false;
+        float trimStart = prim->findAutoTrimStartNorm();
+        it.startNorm = std::min(trimStart, it.endNorm - 0.02f);
+        return true;
+    }
+
+    bool toggleAutoNormalizeWave(int slotIdx, int velLayerIdx, int rrIdx) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        auto& s = slot(slotIdx);
+        int vl = std::clamp(velLayerIdx, 0, kMaxVelLayers - 1);
+        auto& rrs = s.velLayers[vl].rrs;
+        if (rrIdx < 0 || rrIdx >= static_cast<int>(rrs.size())) return false;
+        auto& it = rrs[static_cast<size_t>(rrIdx)];
+        auto prim = it.primarySource();
+        if (!prim) return false;
+        if (std::fabs(it.normGain - 1.0f) > 0.02f) it.normGain = 1.0f;
+        else it.normGain = prim->computeNormalizeGain();
+        return true;
+    }
+
+    bool resetWaveTrim(int slotIdx, int velLayerIdx, int rrIdx) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        auto& s = slot(slotIdx);
+        int vl = std::clamp(velLayerIdx, 0, kMaxVelLayers - 1);
+        auto& rrs = s.velLayers[vl].rrs;
+        if (rrIdx < 0 || rrIdx >= static_cast<int>(rrs.size())) return false;
+        auto& it = rrs[static_cast<size_t>(rrIdx)];
+        it.startNorm = 0.0f;
+        it.endNorm = 1.0f;
+        it.fadeInNorm = 0.0f;
+        it.fadeOutNorm = 0.0f;
+        it.normGain = 1.0f;
+        return true;
     }
 
     void resetStagePositions() {
@@ -282,6 +534,8 @@ public:
         wasRoomRun_ = false;
         wasHallRun_ = false;
         for (auto& v : voices_) v.active = false;
+        for (auto& sh : schedHits_) sh.active = false;
+        for (auto& hp : heldPerfs_) hp.active = false;
         ensureScratch(4096);
     }
 
@@ -294,6 +548,7 @@ public:
     int activeVoiceCount() const { return activeVoices_.load(std::memory_order_relaxed); }
     float currentGrDb() const { return masterFx_.currentGrDb(); }
     float currentOutLevel() const { return masterFx_.currentOutLevel(); }
+    int lastMidiVelocity127() const { return lastMidiVel127_.load(std::memory_order_relaxed); }
 
     void getLastTriggeredVoice(int& outSlot, int& outVelLayer, int& outRR, uint32_t& outSeq) const {
         outSlot = lastVoiceSlot_.load(std::memory_order_relaxed);
@@ -322,13 +577,8 @@ public:
         }
     }
 
-    uint64_t totalSampleRamBytes() const {
-        return totalRamBytes_.load(std::memory_order_relaxed);
-    }
-
-    bool isIdleSleeping() const {
-        return idleSleeping_.load(std::memory_order_relaxed);
-    }
+    uint64_t totalSampleRamBytes() const { return totalRamBytes_.load(std::memory_order_relaxed); }
+    bool isIdleSleeping() const { return idleSleeping_.load(std::memory_order_relaxed); }
 
     bool isNotePlaying(int midiNote) const {
         if (midiNote < 0 || midiNote >= 128) return false;
@@ -338,6 +588,8 @@ public:
     void panicAllNotesOff() {
         std::lock_guard<std::mutex> lock(stateMutex_);
         for (auto& v : voices_) v.active = false;
+        for (auto& sh : schedHits_) sh.active = false;
+        for (auto& hp : heldPerfs_) hp.active = false;
         for (int i = 0; i < 128; ++i) notePlaying_[i].store(0, std::memory_order_relaxed);
         activeVoices_.store(0, std::memory_order_relaxed);
         roomBus_.reset();
@@ -348,10 +600,10 @@ public:
         idleSleeping_.store(true, std::memory_order_relaxed);
     }
 
-    // Reload a specific WAV into an exact (slot, velLayer, rr, mic) for FL Studio project recall
     bool reloadWavIntoExactLocation(int slotIdx, int vl, int rr, int mic,
                                     const std::filesystem::path& filePath, const std::string& pathUtf8,
-                                    float startNorm, float endNorm, float fadeInNorm, float fadeOutNorm) {
+                                    float startNorm, float endNorm, float fadeInNorm, float fadeOutNorm,
+                                    float normGain = 1.0f) {
         if (slotIdx < 0 || slotIdx >= kTotalSlots || vl < 0 || vl >= kMaxVelLayers ||
             rr < 0 || rr >= kMaxRoundRobins || mic < 0 || mic >= 4) return false;
         auto buf = std::make_shared<AudioBuffer>();
@@ -368,11 +620,11 @@ public:
         it.endNorm     = std::clamp(endNorm, it.startNorm + 0.02f, 1.0f);
         it.fadeInNorm  = std::clamp(fadeInNorm, 0.0f, 0.5f);
         it.fadeOutNorm = std::clamp(fadeOutNorm, 0.0f, 0.5f);
+        it.normGain    = std::clamp(normGain, 0.25f, 8.0f);
         recalcRamBytesLocked();
         return true;
     }
 
-    // Loads sample respecting Max 4 Velocity Layers and Max 9 Round-Robins per layer
     bool loadSampleIntoSlot(int slotIdx, const std::filesystem::path& filePath, int preferredVelLayer = -1,
                             int* outVelLayer = nullptr, int* outRR = nullptr, const std::string& pathUtf8 = "") {
         auto buf = std::make_shared<AudioBuffer>();
@@ -404,11 +656,9 @@ public:
         }
         if (targetIdx < 0) {
             if (static_cast<int>(rrs.size()) >= kMaxRoundRobins) {
-                return false; // Hard limit of 9 RRs per velocity layer
+                return false;
             }
             MultiMicSample mm;
-            mm.velMin = static_cast<float>(vl) / static_cast<float>(kMaxVelLayers);
-            mm.velMax = static_cast<float>(vl + 1) / static_cast<float>(kMaxVelLayers);
             rrs.push_back(std::move(mm));
             targetIdx = static_cast<int>(rrs.size()) - 1;
         }
@@ -423,8 +673,17 @@ public:
         if (firstLoad) {
             s.stageX = 0.0f;
             s.stageY = 0.0f;
+            if (meta.isLoopSample) {
+                s.loopMode = LoopMode::BpmSync;
+                float bars = meta.detectedBars;
+                if (bars <= 0.0f && meta.detectedBpm > 0.0f && buf->sampleRate > 0) {
+                    double durSec = static_cast<double>(buf->numFrames()) / static_cast<double>(buf->sampleRate);
+                    bars = static_cast<float>((durSec * (meta.detectedBpm / 60.0)) / 4.0);
+                }
+                if (bars > 0.0f) s.syncBarIdx = barsToSyncBarIndex(bars);
+                else s.syncBarIdx = 1; // 1 BAR default
+            }
         }
-        s.purged = false;
         recalcRamBytesLocked();
         if (outVelLayer) *outVelLayer = vl;
         if (outRR) *outRR = targetIdx;
@@ -434,27 +693,38 @@ public:
     void triggerNoteOn(int midiNote, float velocity01) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         velocity01 = std::clamp(velocity01, 0.01f, 1.0f);
-        float shapedVel = applyVelocityCurve(velocity01);
+        lastMidiVel127_.store(std::clamp(static_cast<int>(std::round(velocity01 * 127.0f)), 1, 127), std::memory_order_relaxed);
 
         if (midiNote >= 0 && midiNote < 128)
             notePlaying_[midiNote].fetch_add(1, std::memory_order_relaxed);
 
-        // Batch age prevents same-note slots in same choke group from choking each other
-        uint64_t batchAge = voiceCounter_;
+        bool anySolo = false;
+        for (int i = 0; i < kTotalSlots; ++i) {
+            if (slots_[i].soloed) { anySolo = true; break; }
+        }
 
         for (int sIdx = 0; sIdx < kTotalSlots; ++sIdx) {
             auto& s = slots_[sIdx];
-            if (s.midiNote != midiNote || s.purged || !s.hasAnySample()) continue;
+            if (s.midiNote != midiNote || !s.hasAnySample()) continue;
+            if (s.muted) continue;
+            if (anySolo && !s.soloed) continue;
 
-            if (s.chokeGroup > 0) {
-                for (auto& v : voices_) {
-                    if (v.active && v.age <= batchAge && v.chokeGroup == s.chokeGroup) {
-                        v.choking = true;
-                        v.chokeDec = 1.0f / std::max(1.0f, sr_ * 0.005f);
-                    }
+            float effVel = shapeSlotVelocity(s, velocity01);
+            idleSamples_ = 0;
+            idleSleeping_.store(false, std::memory_order_relaxed);
+
+            if (!s.perf.perfOn || s.loopMode != LoopMode::Off) {
+                // Direct hit (with optional Random Time humanize delay)
+                int delaySamp = computeHumanizeDelaySamples(s.perf.randTime);
+                float hVel = applyHumanizeVel(effVel, s.perf.randVel);
+                if (delaySamp <= 0) {
+                    fireSlotHitLocked(sIdx, midiNote, hVel);
+                } else {
+                    scheduleHitLocked(sIdx, midiNote, hVel, delaySamp);
                 }
+            } else {
+                triggerPerformanceLocked(sIdx, midiNote, effVel);
             }
-            spawnVoice(sIdx, midiNote, shapedVel);
         }
     }
 
@@ -464,9 +734,17 @@ public:
             int cur = notePlaying_[midiNote].load(std::memory_order_relaxed);
             notePlaying_[midiNote].store(std::max(0, cur - 1), std::memory_order_relaxed);
         }
+        // Stop held Roll / Repeat-Loop performance on Note-Off
+        for (auto& hp : heldPerfs_) {
+            if (hp.active && hp.midiNote == midiNote) hp.active = false;
+        }
+        // Stop looped voices smoothly on Note-Off (25ms fade)
         for (auto& v : voices_) {
-            if (v.active && !v.oneShot && v.midiNote == midiNote)
+            if (v.active && v.loopMode != LoopMode::Off && v.midiNote == midiNote) {
                 v.releasing = true;
+                double fadeSamp = std::max(32.0, static_cast<double>(sr_) * 0.025);
+                v.releaseMul = fastExp(-6.907755f / static_cast<float>(fadeSamp));
+            }
         }
     }
 
@@ -498,7 +776,8 @@ public:
         return out.empty() ? "SLOT" : out;
     }
 
-    // Format 5: Saves 36 slots + full 4-Bus Mixer + Global Fake Mic + 6 Master FX + PUNISH
+    // Format 6: Saves all 36 slots (including Loop/Sync, VelSplits/Xfade, Tone, Mute/Solo, full Perform config)
+    // + 4-Bus Mixer + Stage ON/OFF + Global RR/VelRand + 6 Master FX + PUNISH
     bool exportKitToNm6(const std::filesystem::path& targetPath, const std::string& libName) {
         std::lock_guard<std::mutex> lock(stateMutex_);
         Nm6Pack pack;
@@ -506,7 +785,7 @@ public:
 
         const auto& p = params_;
         const auto& fx = p.fx;
-        std::string json = "{\"format\":5,\"mix\":{";
+        std::string json = "{\"format\":6,\"mix\":{";
         json += "\"bg0\":" + fmtFloatC(p.busGain[0]) +
                 ",\"bg1\":" + fmtFloatC(p.busGain[1]) +
                 ",\"bg2\":" + fmtFloatC(p.busGain[2]) +
@@ -516,6 +795,9 @@ public:
                 ",\"bb2\":" + std::to_string(p.busBypass[2] ? 1 : 0) +
                 ",\"bb3\":" + std::to_string(p.busBypass[3] ? 1 : 0) +
                 ",\"gfm\":" + std::to_string(p.globalFakeMic ? 1 : 0) +
+                ",\"stg\":" + std::to_string(p.stageOn ? 1 : 0) +
+                ",\"grr\":" + std::to_string(p.globalRR ? 1 : 0) +
+                ",\"gvr\":" + std::to_string(p.globalVelRand ? 1 : 0) +
                 ",\"fon\":" + std::to_string(fx.filterOn ? 1 : 0) +
                 ",\"ftp\":" + std::to_string(fx.filterType) +
                 ",\"fco\":" + fmtFloatC(fx.filterCutoffHz) +
@@ -562,6 +844,7 @@ public:
         json += "},\"slots\":[";
         for (int i = 0; i < kTotalSlots; ++i) {
             const auto& s = slots_[i];
+            const auto& pf = s.perf;
             if (i > 0) json += ",";
             json += "{\"i\":" + std::to_string(i) +
                     ",\"n\":\"" + sanitizeJsonStr(s.name) + "\"" +
@@ -571,13 +854,39 @@ public:
                     ",\"y\":" + fmtFloatC(s.stageY) +
                     ",\"g\":" + fmtFloatC(s.gain) +
                     ",\"p\":" + fmtFloatC(s.pitchSemitones) +
+                    ",\"tl\":" + fmtFloatC(s.toneLowDb) +
+                    ",\"th\":" + fmtFloatC(s.toneHighDb) +
                     ",\"a\":" + fmtFloatC(s.attackMs) +
                     ",\"r\":" + fmtFloatC(s.releaseMs) +
                     ",\"fr\":" + std::to_string(s.fakeRR ? 1 : 0) +
                     ",\"fv\":" + std::to_string(s.fakeVel ? 1 : 0) +
-                    ",\"os\":" + std::to_string(s.oneShot ? 1 : 0) +
-                    ",\"cg\":" + std::to_string(s.chokeGroup) +
                     ",\"rv\":" + std::to_string(s.reverse ? 1 : 0) +
+                    ",\"mu\":" + std::to_string(s.muted ? 1 : 0) +
+                    ",\"so\":" + std::to_string(s.soloed ? 1 : 0) +
+                    ",\"lm\":" + std::to_string(static_cast<int>(s.loopMode)) +
+                    ",\"sb\":" + std::to_string(s.syncBarIdx) +
+                    ",\"sr\":" + std::to_string(s.syncRateIdx) +
+                    ",\"vs0\":" + std::to_string(s.velSplits[0]) +
+                    ",\"vs1\":" + std::to_string(s.velSplits[1]) +
+                    ",\"vs2\":" + std::to_string(s.velSplits[2]) +
+                    ",\"vx\":" + std::to_string(s.velXfade ? 1 : 0) +
+                    ",\"vmn\":" + fmtFloatC(pf.velCurveMin) +
+                    ",\"vmx\":" + fmtFloatC(pf.velCurveMax) +
+                    ",\"vbd\":" + fmtFloatC(pf.velCurveBend) +
+                    ",\"umv\":" + std::to_string(pf.useMidiVel ? 1 : 0) +
+                    ",\"ccn\":" + std::to_string(pf.ccNumber) +
+                    ",\"vc\":" + std::to_string(pf.voiceCancel ? 1 : 0) +
+                    ",\"po\":" + std::to_string(pf.perfOn ? 1 : 0) +
+                    ",\"pm\":" + std::to_string(static_cast<int>(pf.perfMode)) +
+                    ",\"pl\":" + std::to_string(pf.perfLengthIdx) +
+                    ",\"pr\":" + fmtFloatC(pf.perfRate) +
+                    ",\"pa\":" + fmtFloatC(pf.perfAmt) +
+                    ",\"prs\":" + std::to_string(pf.perfRollSource) +
+                    ",\"prl\":" + std::to_string(pf.perfRepeatLoop ? 1 : 0) +
+                    ",\"pra\":" + std::to_string(pf.perfRepeatAccent) +
+                    ",\"prp\":" + std::to_string(pf.perfRepeatRamp ? 1 : 0) +
+                    ",\"rt\":" + fmtFloatC(pf.randTime) +
+                    ",\"rvl\":" + fmtFloatC(pf.randVel) +
                     ",\"s\":[";
             bool firstSamp = true;
             for (int vl = 0; vl < kMaxVelLayers; ++vl) {
@@ -592,7 +901,7 @@ public:
                         firstSamp = false;
                         json += "[" + std::to_string(vl) + "," + std::to_string(r) + "," + std::to_string(mic) + "," +
                                 std::to_string(sid) + "," + fmtFloatC(it.startNorm) + "," + fmtFloatC(it.endNorm) + "," +
-                                fmtFloatC(it.fadeInNorm) + "," + fmtFloatC(it.fadeOutNorm) + "]";
+                                fmtFloatC(it.fadeInNorm) + "," + fmtFloatC(it.fadeOutNorm) + "," + fmtFloatC(it.normGain) + "]";
                     }
                 }
             }
@@ -615,6 +924,8 @@ public:
 
         std::lock_guard<std::mutex> lock(stateMutex_);
         for (auto& v : voices_) v.active = false;
+        for (auto& sh : schedHits_) sh.active = false;
+        for (auto& hp : heldPerfs_) hp.active = false;
         for (int i = 0; i < kTotalSlots; ++i) {
             resetSlotDefaultsLocked(slots_[i]);
         }
@@ -640,36 +951,43 @@ public:
                     if (kp != std::string::npos) dst = parseFloatC(mChunk.c_str() + kp + std::strlen(k));
                 };
                 auto& p = params_;
-                auto& fx = p.fx;
                 readMFlt("\"bg0\":", p.busGain[0]); readMFlt("\"bg1\":", p.busGain[1]);
                 readMFlt("\"bg2\":", p.busGain[2]); readMFlt("\"bg3\":", p.busGain[3]);
                 readMBool("\"bb0\":", p.busBypass[0]); readMBool("\"bb1\":", p.busBypass[1]);
                 readMBool("\"bb2\":", p.busBypass[2]); readMBool("\"bb3\":", p.busBypass[3]);
                 readMBool("\"gfm\":", p.globalFakeMic);
-                readMBool("\"fon\":", fx.filterOn); readMInt("\"ftp\":", fx.filterType);
-                readMFlt("\"fco\":", fx.filterCutoffHz); readMFlt("\"frs\":", fx.filterRes);
-                readMBool("\"eon\":", fx.eqOn);
-                readMFlt("\"elf\":", fx.eqLowFreq); readMFlt("\"elg\":", fx.eqLowGain);
-                readMFlt("\"emf\":", fx.eqMidFreq); readMFlt("\"emg\":", fx.eqMidGain);
-                readMFlt("\"ehf\":", fx.eqHighFreq); readMFlt("\"ehg\":", fx.eqHighGain);
-                readMBool("\"con\":", fx.compOn); readMFlt("\"cth\":", fx.compThreshDb);
-                readMFlt("\"crt\":", fx.compRatio); readMFlt("\"cat\":", fx.compAttackMs);
-                readMFlt("\"crl\":", fx.compReleaseMs); readMFlt("\"ckn\":", fx.compKneeDb);
-                readMFlt("\"cmk\":", fx.compMakeupDb);
-                readMBool("\"son\":", fx.satOn); readMInt("\"smd\":", fx.satMode);
-                readMFlt("\"sdr\":", fx.satDrive); readMFlt("\"swm\":", fx.satWarmth); readMFlt("\"smx\":", fx.satMix);
-                readMBool("\"don\":", fx.delayOn); readMInt("\"dmd\":", fx.delayMode);
-                readMFlt("\"dtm\":", fx.delayTimeMs); readMFlt("\"dfb\":", fx.delayFeedback);
-                readMFlt("\"dtn\":", fx.delayTone); readMFlt("\"dwd\":", fx.delayWidth); readMFlt("\"dmx\":", fx.delayMix);
-                readMBool("\"ron\":", fx.revOn); readMInt("\"rmd\":", fx.revMode);
-                readMFlt("\"rpd\":", fx.revPreDelayMs); readMFlt("\"rdc\":", fx.revDecaySec);
-                readMFlt("\"rsz\":", fx.revSize); readMFlt("\"rlc\":", fx.revLowCutHz);
-                readMFlt("\"rhc\":", fx.revHighCutHz); readMFlt("\"rmx\":", fx.revMix);
-                readMBool("\"lim\":", fx.limiterOn); readMBool("\"mbs\":", fx.monoBass);
-                readMBool("\"pon\":", fx.punishOn); readMFlt("\"pam\":", fx.punishAmount);
-                int pmd = static_cast<int>(fx.punishMode);
-                readMInt("\"pmd\":", pmd);
-                fx.punishMode = static_cast<PunishMode>(std::clamp(pmd, 0, 2));
+                readMBool("\"stg\":", p.stageOn);
+                readMBool("\"grr\":", p.globalRR);
+                readMBool("\"gvr\":", p.globalVelRand);
+
+                // Respect LOCK FX when loading presets!
+                if (!p.lockFx) {
+                    auto& fx = p.fx;
+                    readMBool("\"fon\":", fx.filterOn); readMInt("\"ftp\":", fx.filterType);
+                    readMFlt("\"fco\":", fx.filterCutoffHz); readMFlt("\"frs\":", fx.filterRes);
+                    readMBool("\"eon\":", fx.eqOn);
+                    readMFlt("\"elf\":", fx.eqLowFreq); readMFlt("\"elg\":", fx.eqLowGain);
+                    readMFlt("\"emf\":", fx.eqMidFreq); readMFlt("\"emg\":", fx.eqMidGain);
+                    readMFlt("\"ehf\":", fx.eqHighFreq); readMFlt("\"ehg\":", fx.eqHighGain);
+                    readMBool("\"con\":", fx.compOn); readMFlt("\"cth\":", fx.compThreshDb);
+                    readMFlt("\"crt\":", fx.compRatio); readMFlt("\"cat\":", fx.compAttackMs);
+                    readMFlt("\"crl\":", fx.compReleaseMs); readMFlt("\"ckn\":", fx.compKneeDb);
+                    readMFlt("\"cmk\":", fx.compMakeupDb);
+                    readMBool("\"son\":", fx.satOn); readMInt("\"smd\":", fx.satMode);
+                    readMFlt("\"sdr\":", fx.satDrive); readMFlt("\"swm\":", fx.satWarmth); readMFlt("\"smx\":", fx.satMix);
+                    readMBool("\"don\":", fx.delayOn); readMInt("\"dmd\":", fx.delayMode);
+                    readMFlt("\"dtm\":", fx.delayTimeMs); readMFlt("\"dfb\":", fx.delayFeedback);
+                    readMFlt("\"dtn\":", fx.delayTone); readMFlt("\"dwd\":", fx.delayWidth); readMFlt("\"dmx\":", fx.delayMix);
+                    readMBool("\"ron\":", fx.revOn); readMInt("\"rmd\":", fx.revMode);
+                    readMFlt("\"rpd\":", fx.revPreDelayMs); readMFlt("\"rdc\":", fx.revDecaySec);
+                    readMFlt("\"rsz\":", fx.revSize); readMFlt("\"rlc\":", fx.revLowCutHz);
+                    readMFlt("\"rhc\":", fx.revHighCutHz); readMFlt("\"rmx\":", fx.revMix);
+                    readMBool("\"lim\":", fx.limiterOn); readMBool("\"mbs\":", fx.monoBass);
+                    readMBool("\"pon\":", fx.punishOn); readMFlt("\"pam\":", fx.punishAmount);
+                    int pmd = static_cast<int>(fx.punishMode);
+                    readMInt("\"pmd\":", pmd);
+                    fx.punishMode = static_cast<PunishMode>(std::clamp(pmd, 0, 2));
+                }
             }
         }
         if (outHasMixParams) *outHasMixParams = hasMix;
@@ -682,6 +1000,7 @@ public:
             std::string chunk = js.substr(pos, endObj - pos + 2);
             if (idx >= 0 && idx < kTotalSlots) {
                 auto& s = slots_[idx];
+                auto& pf = s.perf;
                 auto nPos = chunk.find("\"n\":\"");
                 if (nPos != std::string::npos) {
                     auto nEnd = chunk.find("\"", nPos + 5);
@@ -690,6 +1009,10 @@ public:
                 auto readIntKey = [&](const char* k, int& dst) {
                     auto kp = chunk.find(k);
                     if (kp != std::string::npos) dst = std::atoi(chunk.c_str() + kp + std::strlen(k));
+                };
+                auto readBoolKey = [&](const char* k, bool& dst) {
+                    auto kp = chunk.find(k);
+                    if (kp != std::string::npos) dst = (std::atoi(chunk.c_str() + kp + std::strlen(k)) != 0);
                 };
                 auto readFltKey = [&](const char* k, float& dst) {
                     auto kp = chunk.find(k);
@@ -705,14 +1028,46 @@ public:
                 readFltKey("\"y\":", s.stageY);
                 readFltKey("\"g\":", s.gain);
                 readFltKey("\"p\":", s.pitchSemitones);
+                readFltKey("\"tl\":", s.toneLowDb);
+                readFltKey("\"th\":", s.toneHighDb);
                 readFltKey("\"a\":", s.attackMs);
                 readFltKey("\"r\":", s.releaseMs);
-                int bTmp = 0;
-                if (chunk.find("\"fr\":") != std::string::npos) { readIntKey("\"fr\":", bTmp); s.fakeRR = (bTmp != 0); }
-                if (chunk.find("\"fv\":") != std::string::npos) { readIntKey("\"fv\":", bTmp); s.fakeVel = (bTmp != 0); }
-                if (chunk.find("\"os\":") != std::string::npos) { readIntKey("\"os\":", bTmp); s.oneShot = (bTmp != 0); }
-                readIntKey("\"cg\":", s.chokeGroup);
-                if (chunk.find("\"rv\":") != std::string::npos) { readIntKey("\"rv\":", bTmp); s.reverse = (bTmp != 0); }
+                readBoolKey("\"fr\":", s.fakeRR);
+                readBoolKey("\"fv\":", s.fakeVel);
+                readBoolKey("\"rv\":", s.reverse);
+                readBoolKey("\"mu\":", s.muted);
+                readBoolKey("\"so\":", s.soloed);
+                int lmInt = 0;
+                if (chunk.find("\"lm\":") != std::string::npos) {
+                    readIntKey("\"lm\":", lmInt);
+                    s.loopMode = static_cast<LoopMode>(std::clamp(lmInt, 0, 2));
+                }
+                readIntKey("\"sb\":", s.syncBarIdx); s.syncBarIdx = std::clamp(s.syncBarIdx, 0, 4);
+                readIntKey("\"sr\":", s.syncRateIdx); s.syncRateIdx = std::clamp(s.syncRateIdx, 0, 2);
+                readIntKey("\"vs0\":", s.velSplits[0]);
+                readIntKey("\"vs1\":", s.velSplits[1]);
+                readIntKey("\"vs2\":", s.velSplits[2]);
+                clampVelSplits(s.velSplits);
+                readBoolKey("\"vx\":", s.velXfade);
+
+                readFltKey("\"vmn\":", pf.velCurveMin);
+                readFltKey("\"vmx\":", pf.velCurveMax);
+                readFltKey("\"vbd\":", pf.velCurveBend);
+                readBoolKey("\"umv\":", pf.useMidiVel);
+                readIntKey("\"ccn\":", pf.ccNumber);
+                readBoolKey("\"vc\":", pf.voiceCancel);
+                readBoolKey("\"po\":", pf.perfOn);
+                int pmInt = static_cast<int>(pf.perfMode);
+                readIntKey("\"pm\":", pmInt); pf.perfMode = static_cast<PerfMode>(std::clamp(pmInt, 0, 4));
+                readIntKey("\"pl\":", pf.perfLengthIdx); pf.perfLengthIdx = std::clamp(pf.perfLengthIdx, 0, 5);
+                readFltKey("\"pr\":", pf.perfRate);
+                readFltKey("\"pa\":", pf.perfAmt);
+                readIntKey("\"prs\":", pf.perfRollSource); pf.perfRollSource = std::clamp(pf.perfRollSource, 0, 2);
+                readBoolKey("\"prl\":", pf.perfRepeatLoop);
+                readIntKey("\"pra\":", pf.perfRepeatAccent); pf.perfRepeatAccent = std::clamp(pf.perfRepeatAccent, 0, 4);
+                readBoolKey("\"prp\":", pf.perfRepeatRamp);
+                readFltKey("\"rt\":", pf.randTime);
+                readFltKey("\"rvl\":", pf.randVel);
 
                 auto sArr = chunk.find("\"s\":[");
                 if (sArr != std::string::npos) {
@@ -725,9 +1080,10 @@ public:
                         std::istringstream tiss(tupleStr);
                         tiss.imbue(std::locale::classic());
                         int vl = 0, r = 0, mic = 0, sid = 0;
-                        float st = 0.0f, en = 1.0f, fi = 0.0f, fo = 0.0f;
+                        float st = 0.0f, en = 1.0f, fi = 0.0f, fo = 0.0f, ng = 1.0f;
                         if (tiss >> vl >> r >> mic >> sid) {
                             tiss >> st >> en >> fi >> fo;
+                            if (!(tiss >> ng)) ng = 1.0f;
                             if (vl >= 0 && vl < kMaxVelLayers && r >= 0 && r < kMaxRoundRobins &&
                                 mic >= 0 && mic < 4 && sid >= 0 && static_cast<size_t>(sid) < decoded.size() && decoded[sid]) {
                                 auto& rrs = s.velLayers[vl].rrs;
@@ -735,11 +1091,10 @@ public:
                                 auto& it = rrs[static_cast<size_t>(r)];
                                 it.mics[static_cast<size_t>(mic)] = decoded[sid];
                                 it.startNorm = st; it.endNorm = en; it.fadeInNorm = fi; it.fadeOutNorm = fo;
+                                it.normGain = std::clamp(ng, 0.25f, 8.0f);
                             }
                         }
-                        p = chunk.find(']', p);
-                        if (p == std::string::npos) break;
-                        ++p;
+                        p = closeBr + 1;
                     }
                 }
             }
@@ -749,7 +1104,13 @@ public:
         return true;
     }
 
-    // Ultra-Low CPU Block-Based Audio Processing (Active Voice List + Fast-Path Playback + Multi-Out Safe Idle Sleep)
+    static void clampVelSplits(std::array<int, 3>& sp) {
+        sp[0] = std::clamp(sp[0], 4, 115);
+        sp[1] = std::clamp(sp[1], sp[0] + 4, 119);
+        sp[2] = std::clamp(sp[2], sp[1] + 4, 123);
+    }
+
+    // Ultra-Low CPU Block-Based Audio Processing (Mono Fast-Path + Perf Scheduler + BPM-Sync Loop + Zero-CPU Sleep)
     void process(ProcessBuffers& pb) {
         if (!pb.mainL || !pb.mainR || pb.numSamples <= 0) return;
 
@@ -767,7 +1128,10 @@ public:
         }
         if (!lock.owns_lock() && pb.offlineRender) lock.lock();
 
-        // Collect ONLY active voices once per block
+        // 1. Advance Sample-Accurate Performance Scheduler (CRESC/SWELL/FLAM/ROLL/REPEAT/RANDOM TIME)
+        bool hasPendingPerf = advancePerformanceSchedulerLocked(N);
+
+        // 2. Collect ONLY active voices once per block
         Voice* activeList[kMaxVoices];
         int activeCount = 0;
         for (auto& v : voices_) {
@@ -776,7 +1140,7 @@ public:
             }
         }
 
-        if (activeCount == 0 && idleSleeping_.load(std::memory_order_relaxed)) {
+        if (activeCount == 0 && !hasPendingPerf && idleSleeping_.load(std::memory_order_relaxed)) {
             std::fill(pb.mainL, pb.mainL + N, 0.0f);
             std::fill(pb.mainR, pb.mainR + N, 0.0f);
             for (int b = 0; b < 4; ++b) {
@@ -812,28 +1176,40 @@ public:
             std::fill(ssL, ssL + N, 0.0f); std::fill(ssR, ssR + N, 0.0f);
         }
 
-        // Reset synthetic mic reverb tails cleanly on OFF -> ON transition
         if (runRoom && !wasRoomRun_) roomBus_.reset();
         wasRoomRun_ = runRoom;
         if (runHall && !wasHallRun_) hallBus_.reset();
         wasHallRun_ = runHall;
 
-        // Voice-outer, sample-inner block loop (dramatically higher CPU L1 cache hit rate!)
+        const double curBpm = hostBpm_.load(std::memory_order_relaxed);
+        const bool stageActive = params_.stageOn;
+
         int remainingActive = 0;
         for (int vi = 0; vi < activeCount; ++vi) {
             Voice& v = *activeList[vi];
             const double regionLen = std::max(8.0, v.endFrame - v.startFrame);
-            const float depth = std::clamp(v.stageDepth, 0.0f, 1.0f);
+            const float depth = stageActive ? std::clamp(v.stageDepth, 0.0f, 1.0f) : 0.0f;
             const float closeDryScale = 1.0f - depth * 0.62f;
-            const float roomDepthSend = 0.35f + depth * 1.15f;
-            const float hallDepthSend = 0.20f + depth * 1.85f;
+            const float roomDepthSend = stageActive ? (0.35f + depth * 1.15f) : 0.55f;
+            const float hallDepthSend = stageActive ? (0.20f + depth * 1.85f) : 0.45f;
             const bool needRoomSend = !v.hasRealRoom && v.synthRoom && runRoom;
             const bool needHallSend = !v.hasRealHall && v.synthHall && runHall;
             const bool needSubSend  = !v.hasRealSub  && v.synthSub  && runSub;
             const bool needRealRoom = v.hasRealRoom && runRoom;
             const bool needRealHall = v.hasRealHall && runHall;
             const bool needRealSub  = v.hasRealSub  && runSub;
-            const bool hasExtraDsp  = v.useToneEq || v.useFormant || v.useVelLpf || (v.velDrive > 0.01f) || v.useStageLpf;
+            const bool hasExtraDsp  = v.useToneEq || v.useFormant || v.useRrShelf || v.useVelLpf || v.useVelCrack || (v.velDrive > 0.01f) || (stageActive && v.useStageLpf);
+            const float panL = stageActive ? v.panL : 0.70710678f;
+            const float panR = stageActive ? v.panR : 0.70710678f;
+
+            // Update BPM-synced slice length dynamically if DAW tempo changed mid-loop!
+            if (v.loopMode == LoopMode::BpmSync) {
+                const auto& sl = slots_[v.slotIndex];
+                float bars = syncBarIndexToBars(sl.syncBarIdx);
+                float mult = (sl.syncRateIdx == 0) ? 0.5f : ((sl.syncRateIdx == 2) ? 2.0f : 1.0f);
+                double targetLoopSec = (bars * 4.0 * 60.0) / std::max(30.0, curBpm * mult);
+                v.syncSliceLenHost = std::max(32.0, (targetLoopSec * static_cast<double>(sr_)) / static_cast<double>(v.syncNumSlices));
+            }
 
             for (int n = 0; n < N; ++n) {
                 if (v.choking) {
@@ -841,15 +1217,36 @@ public:
                     if (v.chokeFade <= 0.0f) { v.active = false; break; }
                 }
 
-                double relPos = v.playPos - v.startFrame;
-                if (relPos < 0.0 || relPos >= regionLen) {
-                    v.active = false;
-                    break;
+                // Handle BPM-Sync & Free Loop wrapping
+                if (v.loopMode == LoopMode::BpmSync) {
+                    v.syncSliceClock += 1.0;
+                    if (v.syncSliceClock >= v.syncSliceLenHost) {
+                        v.syncSliceClock -= v.syncSliceLenHost;
+                        v.syncPrevPlayPos = v.playPos;
+                        v.syncCurSlice = (v.syncCurSlice + 1) % v.syncNumSlices;
+                        v.playPos = v.startFrame + static_cast<double>(v.syncCurSlice) * v.syncSliceLenSrc;
+                        v.syncXfade = 0.0f;
+                    }
+                    if (v.playPos >= v.endFrame) {
+                        v.playPos = v.endFrame - 1.0;
+                    }
+                } else if (v.loopMode == LoopMode::Free) {
+                    if (v.playPos >= v.endFrame) {
+                        v.syncPrevPlayPos = v.endFrame - 1.0;
+                        v.playPos = v.startFrame + std::fmod(v.playPos - v.startFrame, regionLen);
+                        v.syncXfade = 0.0f;
+                    }
+                } else {
+                    double relPos = v.playPos - v.startFrame;
+                    if (relPos < 0.0 || relPos >= regionLen) {
+                        v.active = false;
+                        break;
+                    }
                 }
 
                 if (!v.releasing) {
                     if (v.envVal < 1.0f) v.envVal = std::min(1.0f, v.envVal + v.attackInc);
-                    if (v.oneShot && v.elapsedHostSamples >= v.releaseStartFrame) {
+                    if (v.loopMode == LoopMode::Off && v.elapsedHostSamples >= v.releaseStartFrame) {
                         v.releasing = true;
                     }
                 }
@@ -859,14 +1256,17 @@ public:
                 }
 
                 float waveEnv = 1.0f;
-                if (v.fadeInFrames > 1.0 && relPos < v.fadeInFrames) {
-                    float tIn = static_cast<float>(relPos / v.fadeInFrames);
-                    waveEnv *= tIn * tIn;
-                }
-                double rem = regionLen - relPos;
-                if (v.fadeOutFrames > 1.0 && rem < v.fadeOutFrames) {
-                    float tOut = static_cast<float>(std::max(0.0, rem) / v.fadeOutFrames);
-                    waveEnv *= tOut * tOut;
+                if (v.loopMode == LoopMode::Off) {
+                    double relPos = v.playPos - v.startFrame;
+                    if (v.fadeInFrames > 1.0 && relPos < v.fadeInFrames) {
+                        float tIn = static_cast<float>(relPos / v.fadeInFrames);
+                        waveEnv *= tIn * tIn;
+                    }
+                    double rem = regionLen - relPos;
+                    if (v.fadeOutFrames > 1.0 && rem < v.fadeOutFrames) {
+                        float tOut = static_cast<float>(std::max(0.0, rem) / v.fadeOutFrames);
+                        waveEnv *= tOut * tOut;
+                    }
                 }
 
                 float totalGain = v.envVal * waveEnv * v.chokeFade * v.baseGain;
@@ -875,43 +1275,76 @@ public:
                 if (v.unitPitch) {
                     size_t idx = v.reverse
                         ? static_cast<size_t>(std::clamp<int64_t>(static_cast<int64_t>(v.primLen - 1) - static_cast<int64_t>(v.playPos), 0, static_cast<int64_t>(v.primLen - 1)))
-                        : static_cast<size_t>(v.playPos);
-                    if (idx >= v.primLen) { v.active = false; break; }
+                        : static_cast<size_t>(std::clamp<int64_t>(static_cast<int64_t>(v.playPos), 0, static_cast<int64_t>(v.primLen - 1)));
                     sL = v.primL[idx];
-                    sR = v.primR[idx];
+                    sR = v.isMono ? sL : v.primR[idx];
                 } else {
                     if (!readHermite(*v.primaryBuf, v.playPos, v.reverse, sL, sR)) {
-                        v.active = false;
-                        break;
+                        if (v.loopMode == LoopMode::Off) { v.active = false; break; }
                     }
                 }
 
+                // Seamless 5ms micro-crossfade across loop / beat-slice transitions (zero clicks!)
+                if (v.loopMode != LoopMode::Off && v.syncXfade < 1.0f) {
+                    float oL = 0.0f, oR = 0.0f;
+                    if (readHermite(*v.primaryBuf, v.syncPrevPlayPos, v.reverse, oL, oR)) {
+                        float a = v.syncXfade;
+                        sL = oL * (1.0f - a) + sL * a;
+                        sR = oR * (1.0f - a) + sR * a;
+                    }
+                    v.syncPrevPlayPos += v.pitchRatio;
+                    v.syncXfade = std::min(1.0f, v.syncXfade + v.syncXfadeInc);
+                }
+
+                // Mono Voice Fast-Path: run per-voice filters ONCE when mono (saves ~50% voice DSP CPU!)
                 if (hasExtraDsp) {
-                    if (v.useToneEq) {
-                        sL = v.toneHiL.process(v.toneLowL.process(sL));
-                        sR = v.toneHiR.process(v.toneLowR.process(sR));
-                    }
-                    if (v.useFormant) {
-                        sL = v.formantL.process(sL);
-                        sR = v.formantR.process(sR);
-                    }
-                    if (v.useVelLpf) {
-                        sL = v.velLpfL.process(sL);
-                        sR = v.velLpfR.process(sR);
-                    }
-                    if (v.velDrive > 0.01f) {
-                        float d = 1.0f + v.velDrive * 1.5f;
-                        sL = fastTanh(sL * d) / d * 1.15f;
-                        sR = fastTanh(sR * d) / d * 1.15f;
-                    }
-                    if (v.useStageLpf) {
-                        sL = v.stageLpfL.process(sL);
-                        sR = v.stageLpfR.process(sR);
+                    if (v.isMono) {
+                        if (v.useToneEq)   sL = v.toneHiL.process(v.toneLowL.process(sL));
+                        if (v.useFormant)  sL = v.formantL.process(sL);
+                        if (v.useRrShelf)  sL = v.rrShelfL.process(sL);
+                        if (v.useVelLpf)   sL = v.velLpfL.process(sL);
+                        if (v.useVelCrack) sL = v.velCrackL.process(sL);
+                        if (v.velDrive > 0.01f) {
+                            float d = 1.0f + v.velDrive * 1.8f;
+                            sL = fastTanh(sL * d) / d * 1.18f;
+                        }
+                        if (stageActive && v.useStageLpf) sL = v.stageLpfL.process(sL);
+                        sR = sL;
+                    } else {
+                        if (v.useToneEq) {
+                            sL = v.toneHiL.process(v.toneLowL.process(sL));
+                            sR = v.toneHiR.process(v.toneLowR.process(sR));
+                        }
+                        if (v.useFormant) {
+                            sL = v.formantL.process(sL);
+                            sR = v.formantR.process(sR);
+                        }
+                        if (v.useRrShelf) {
+                            sL = v.rrShelfL.process(sL);
+                            sR = v.rrShelfR.process(sR);
+                        }
+                        if (v.useVelLpf) {
+                            sL = v.velLpfL.process(sL);
+                            sR = v.velLpfR.process(sR);
+                        }
+                        if (v.useVelCrack) {
+                            sL = v.velCrackL.process(sL);
+                            sR = v.velCrackR.process(sR);
+                        }
+                        if (v.velDrive > 0.01f) {
+                            float d = 1.0f + v.velDrive * 1.8f;
+                            sL = fastTanh(sL * d) / d * 1.18f;
+                            sR = fastTanh(sR * d) / d * 1.18f;
+                        }
+                        if (stageActive && v.useStageLpf) {
+                            sL = v.stageLpfL.process(sL);
+                            sR = v.stageLpfR.process(sR);
+                        }
                     }
                 }
 
-                float stagedL = sL * totalGain * v.panL;
-                float stagedR = sR * totalGain * v.panR;
+                float stagedL = sL * totalGain * panL;
+                float stagedR = sR * totalGain * panR;
 
                 cL[n] += stagedL * closeDryScale;
                 cR[n] += stagedR * closeDryScale;
@@ -919,8 +1352,8 @@ public:
                 if (needRealRoom) {
                     float rl = 0.0f, rr = 0.0f;
                     if (readHermite(*v.micBufs[1], v.playPos, v.reverse, rl, rr)) {
-                        rrL[n] += rl * totalGain * v.panL * roomDepthSend;
-                        rrR[n] += rr * totalGain * v.panR * roomDepthSend;
+                        rrL[n] += rl * totalGain * panL * roomDepthSend;
+                        rrR[n] += rr * totalGain * panR * roomDepthSend;
                     }
                 } else if (needRoomSend) {
                     srL[n] += stagedL * roomDepthSend;
@@ -930,8 +1363,8 @@ public:
                 if (needRealHall) {
                     float hl = 0.0f, hr = 0.0f;
                     if (readHermite(*v.micBufs[2], v.playPos, v.reverse, hl, hr)) {
-                        hrL[n] += hl * totalGain * v.panL * hallDepthSend;
-                        hrR[n] += hr * totalGain * v.panR * hallDepthSend;
+                        hrL[n] += hl * totalGain * panL * hallDepthSend;
+                        hrR[n] += hr * totalGain * panR * hallDepthSend;
                     }
                 } else if (needHallSend) {
                     shL[n] += stagedL * hallDepthSend;
@@ -1001,7 +1434,7 @@ public:
         }
 
         activeVoices_.store(remainingActive, std::memory_order_relaxed);
-        if (remainingActive == 0 && blockPeak < 1e-5f) {
+        if (remainingActive == 0 && !hasPendingPerf && blockPeak < 1e-5f) {
             idleSamples_ += N;
             if (idleSamples_ > static_cast<int>(sr_ * 0.25f)) {
                 idleSleeping_.store(true, std::memory_order_relaxed);
@@ -1025,13 +1458,231 @@ private:
         scratchSendSubL_.assign(sz, 0.0f);  scratchSendSubR_.assign(sz, 0.0f);
     }
 
-    float applyVelocityCurve(float v) const {
-        if (params_.velCurve == VelocityCurve::Soft) return std::pow(v, 0.65f);
-        if (params_.velCurve == VelocityCurve::Hard) return std::pow(v, 1.55f);
-        return v;
+    float nextRand01() {
+        rngState_ = rngState_ * 1664525u + 1013904223u;
+        return static_cast<float>((rngState_ >> 8) & 0xFFFFFFu) / 16777216.0f;
     }
 
-    // Fixed Reverse Sample-0 boundary check (`idxF > n - 1` instead of `>=`)
+    float shapeSlotVelocity(const SlotConfig& s, float rawVel01) const {
+        float v = rawVel01;
+        if (!s.perf.useMidiVel) {
+            v = (s.perf.ccNumber == 11) ? params_.midiExpression : params_.midiModWheel;
+            v = std::clamp(v, 0.02f, 1.0f);
+        } else {
+            if (params_.velCurve == VelocityCurve::Soft) v = std::pow(v, 0.65f);
+            else if (params_.velCurve == VelocityCurve::Hard) v = std::pow(v, 1.55f);
+        }
+        // Apply per-key Visual Velocity Curve (Min / Max / Bend)
+        float expPow = std::pow(2.5f, std::clamp(s.perf.velCurveBend, -1.0f, 1.0f));
+        float curved = std::pow(std::clamp(v, 0.001f, 1.0f), expPow);
+        float lo = std::clamp(s.perf.velCurveMin, 0.0f, 0.90f);
+        float hi = std::clamp(s.perf.velCurveMax, lo + 0.05f, 1.0f);
+        return std::clamp(lo + curved * (hi - lo), 0.01f, 1.0f);
+    }
+
+    int computeHumanizeDelaySamples(float randTime01) {
+        if (randTime01 <= 0.005f) return 0;
+        float ms = nextRand01() * randTime01 * 25.0f;
+        return static_cast<int>(ms * 0.001f * sr_);
+    }
+
+    float applyHumanizeVel(float vel01, float slotRandVel01) {
+        float totalR = slotRandVel01 + (params_.globalVelRand ? 0.25f : 0.0f);
+        if (totalR <= 0.005f) return vel01;
+        float delta = (nextRand01() * 2.0f - 1.0f) * std::min(0.35f, totalR * 0.25f);
+        return std::clamp(vel01 + delta, 0.02f, 1.0f);
+    }
+
+    void scheduleHitLocked(int slotIdx, int midiNote, float vel01, int delaySamples) {
+        for (auto& sh : schedHits_) {
+            if (!sh.active) {
+                sh.active = true;
+                sh.slotIdx = slotIdx;
+                sh.midiNote = midiNote;
+                sh.vel01 = std::clamp(vel01, 0.01f, 1.0f);
+                sh.samplesRemaining = std::max(0, delaySamples);
+                return;
+            }
+        }
+    }
+
+    double repeatRateIdxToBeatFraction(float rate01) const {
+        static constexpr double kDivs[6] = { 1.0, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125 }; // 1/4, 1/8, 1/8T, 1/16, 1/16T, 1/32
+        int idx = std::clamp(static_cast<int>(std::round(rate01 * 5.0f)), 0, 5);
+        return kDivs[idx];
+    }
+
+    void triggerPerformanceLocked(int sIdx, int midiNote, float effVel) {
+        const auto& s = slots_[sIdx];
+        const auto& pf = s.perf;
+        const double bpm = std::max(30.0, hostBpm_.load(std::memory_order_relaxed));
+        const double beatSamp = (60.0 / bpm) * static_cast<double>(sr_);
+
+        if (pf.perfMode == PerfMode::Flam) {
+            // Soft grace note immediately, main hit 8..55 ms later
+            float graceVel = std::clamp(effVel * (0.28f + pf.perfAmt * 0.55f), 0.05f, 0.95f);
+            double flamMs = 8.0 + (1.0 - std::clamp(pf.perfRate, 0.0f, 1.0f)) * 47.0;
+            int mainDelay = static_cast<int>(flamMs * 0.001 * sr_) + computeHumanizeDelaySamples(pf.randTime);
+            fireSlotHitLocked(sIdx, midiNote, applyHumanizeVel(graceVel, pf.randVel));
+            scheduleHitLocked(sIdx, midiNote, applyHumanizeVel(effVel, pf.randVel), mainDelay);
+            return;
+        }
+
+        if (pf.perfMode == PerfMode::Cresc || pf.perfMode == PerfMode::Swell) {
+            static constexpr double kLenBars[4] = { 0.25, 0.5, 1.0, 2.0 };
+            double bars = kLenBars[std::clamp(pf.perfLengthIdx, 0, 3)];
+            double totalSamp = bars * 4.0 * beatSamp;
+            double stepBeats = 0.125 + (1.0 - std::clamp(pf.perfRate, 0.0f, 1.0f)) * 0.375; // 1/32 .. 1/8
+            double stepSamp = std::max(static_cast<double>(sr_) * 0.035, stepBeats * beatSamp);
+            int numHits = std::clamp(static_cast<int>(totalSamp / stepSamp), 2, 24);
+            for (int k = 0; k < numHits; ++k) {
+                float u = static_cast<float>(k) / static_cast<float>(std::max(1, numHits - 1));
+                float shape = 1.0f;
+                if (pf.perfMode == PerfMode::Cresc) {
+                    float floorV = std::clamp(1.0f - pf.perfAmt * 0.85f, 0.10f, 1.0f);
+                    shape = floorV + (1.0f - floorV) * (u * u);
+                } else {
+                    float floorV = std::clamp(1.0f - pf.perfAmt * 0.85f, 0.10f, 1.0f);
+                    float env = std::sin(u * kPi);
+                    shape = floorV + (1.0f - floorV) * env;
+                }
+                int dSamp = static_cast<int>(k * stepSamp) + computeHumanizeDelaySamples(pf.randTime);
+                float hv = applyHumanizeVel(effVel * shape, pf.randVel);
+                if (dSamp <= 0) fireSlotHitLocked(sIdx, midiNote, hv);
+                else scheduleHitLocked(sIdx, midiNote, hv, dSamp);
+            }
+            return;
+        }
+
+        if (pf.perfMode == PerfMode::Roll) {
+            float rollVel = effVel;
+            if (pf.perfRollSource == 1) rollVel = std::clamp(params_.midiModWheel, 0.05f, 1.0f);
+            else if (pf.perfRollSource == 2) rollVel = std::clamp(params_.midiExpression, 0.05f, 1.0f);
+            fireSlotHitLocked(sIdx, midiNote, applyHumanizeVel(rollVel, pf.randVel));
+
+            // Register held roll state
+            HeldPerfState* slotHp = nullptr;
+            for (auto& hp : heldPerfs_) {
+                if (hp.active && hp.slotIdx == sIdx && hp.midiNote == midiNote) { slotHp = &hp; break; }
+            }
+            if (!slotHp) {
+                for (auto& hp : heldPerfs_) if (!hp.active) { slotHp = &hp; break; }
+            }
+            if (slotHp) {
+                double intervalMs = 35.0 + (1.0 - std::clamp(pf.perfRate, 0.0f, 1.0f)) * 165.0; // 35..200ms
+                slotHp->active = true;
+                slotHp->slotIdx = sIdx;
+                slotHp->midiNote = midiNote;
+                slotHp->baseVel = effVel;
+                slotHp->stepCount = 1;
+                slotHp->samplesUntilNext = intervalMs * 0.001 * sr_;
+            }
+            return;
+        }
+
+        if (pf.perfMode == PerfMode::Repeat) {
+            static constexpr int kRepLens[6] = { 2, 3, 4, 6, 8, 16 };
+            int nHits = kRepLens[std::clamp(pf.perfLengthIdx, 0, 5)];
+            double stepSamp = std::max(static_cast<double>(sr_) * 0.030, repeatRateIdxToBeatFraction(pf.perfRate) * beatSamp);
+
+            auto calcRepeatVel = [&](int idx, int total) -> float {
+                float u = (total > 1) ? (static_cast<float>(idx) / static_cast<float>(total - 1)) : 1.0f;
+                float amt = std::clamp(pf.perfAmt, 0.0f, 1.0f);
+                float gain = 1.0f;
+                if (pf.perfRepeatAccent == 1)      gain = (1.0f - amt * 0.75f) + amt * 0.75f * u;           // UP
+                else if (pf.perfRepeatAccent == 2) gain = 1.0f - amt * 0.75f * u;                            // DOWN
+                else if (pf.perfRepeatAccent == 3) gain = (idx == 0) ? 1.0f : (1.0f - amt * 0.65f);          // FIRST
+                else if (pf.perfRepeatAccent == 4) gain = (idx == total - 1) ? 1.0f : (1.0f - amt * 0.65f);  // LAST
+                if (pf.perfRepeatRamp) gain = 1.15f - gain * 0.65f;
+                return std::clamp(effVel * gain, 0.05f, 1.0f);
+            };
+
+            if (pf.perfRepeatLoop) {
+                fireSlotHitLocked(sIdx, midiNote, applyHumanizeVel(calcRepeatVel(0, nHits), pf.randVel));
+                HeldPerfState* slotHp = nullptr;
+                for (auto& hp : heldPerfs_) {
+                    if (hp.active && hp.slotIdx == sIdx && hp.midiNote == midiNote) { slotHp = &hp; break; }
+                }
+                if (!slotHp) {
+                    for (auto& hp : heldPerfs_) if (!hp.active) { slotHp = &hp; break; }
+                }
+                if (slotHp) {
+                    slotHp->active = true;
+                    slotHp->slotIdx = sIdx;
+                    slotHp->midiNote = midiNote;
+                    slotHp->baseVel = effVel;
+                    slotHp->stepCount = 1;
+                    slotHp->samplesUntilNext = stepSamp;
+                }
+            } else {
+                for (int k = 0; k < nHits; ++k) {
+                    int dSamp = static_cast<int>(k * stepSamp) + computeHumanizeDelaySamples(pf.randTime);
+                    float hv = applyHumanizeVel(calcRepeatVel(k, nHits), pf.randVel);
+                    if (dSamp <= 0) fireSlotHitLocked(sIdx, midiNote, hv);
+                    else scheduleHitLocked(sIdx, midiNote, hv, dSamp);
+                }
+            }
+        }
+    }
+
+    bool advancePerformanceSchedulerLocked(int numSamples) {
+        bool anyPending = false;
+        for (auto& sh : schedHits_) {
+            if (!sh.active) continue;
+            sh.samplesRemaining -= numSamples;
+            if (sh.samplesRemaining <= 0) {
+                sh.active = false;
+                fireSlotHitLocked(sh.slotIdx, sh.midiNote, sh.vel01);
+            } else {
+                anyPending = true;
+            }
+        }
+
+        const double bpm = std::max(30.0, hostBpm_.load(std::memory_order_relaxed));
+        const double beatSamp = (60.0 / bpm) * static_cast<double>(sr_);
+
+        for (auto& hp : heldPerfs_) {
+            if (!hp.active) continue;
+            anyPending = true;
+            hp.samplesUntilNext -= static_cast<double>(numSamples);
+            if (hp.samplesUntilNext <= 0.0) {
+                const auto& s = slots_[hp.slotIdx];
+                const auto& pf = s.perf;
+                if (!pf.perfOn) { hp.active = false; continue; }
+
+                if (pf.perfMode == PerfMode::Roll) {
+                    float rollVel = hp.baseVel;
+                    if (pf.perfRollSource == 1) rollVel = std::clamp(params_.midiModWheel, 0.05f, 1.0f);
+                    else if (pf.perfRollSource == 2) rollVel = std::clamp(params_.midiExpression, 0.05f, 1.0f);
+                    fireSlotHitLocked(hp.slotIdx, hp.midiNote, applyHumanizeVel(rollVel, pf.randVel));
+                    double intervalMs = 35.0 + (1.0 - std::clamp(pf.perfRate, 0.0f, 1.0f)) * 165.0;
+                    double jitter = (nextRand01() - 0.5) * pf.randTime * 10.0;
+                    hp.samplesUntilNext = std::max(static_cast<double>(sr_) * 0.025, (intervalMs + jitter) * 0.001 * sr_);
+                    ++hp.stepCount;
+                } else if (pf.perfMode == PerfMode::Repeat && pf.perfRepeatLoop) {
+                    static constexpr int kRepLens[6] = { 2, 3, 4, 6, 8, 16 };
+                    int nHits = kRepLens[std::clamp(pf.perfLengthIdx, 0, 5)];
+                    int idx = hp.stepCount % nHits;
+                    float u = (nHits > 1) ? (static_cast<float>(idx) / static_cast<float>(nHits - 1)) : 1.0f;
+                    float amt = std::clamp(pf.perfAmt, 0.0f, 1.0f);
+                    float gain = 1.0f;
+                    if (pf.perfRepeatAccent == 1)      gain = (1.0f - amt * 0.75f) + amt * 0.75f * u;
+                    else if (pf.perfRepeatAccent == 2) gain = 1.0f - amt * 0.75f * u;
+                    else if (pf.perfRepeatAccent == 3) gain = (idx == 0) ? 1.0f : (1.0f - amt * 0.65f);
+                    else if (pf.perfRepeatAccent == 4) gain = (idx == nHits - 1) ? 1.0f : (1.0f - amt * 0.65f);
+                    if (pf.perfRepeatRamp) gain = 1.15f - gain * 0.65f;
+                    fireSlotHitLocked(hp.slotIdx, hp.midiNote, applyHumanizeVel(std::clamp(hp.baseVel * gain, 0.05f, 1.0f), pf.randVel));
+                    double stepSamp = std::max(static_cast<double>(sr_) * 0.030, repeatRateIdxToBeatFraction(pf.perfRate) * beatSamp);
+                    hp.samplesUntilNext = stepSamp;
+                    ++hp.stepCount;
+                } else {
+                    hp.active = false;
+                }
+            }
+        }
+        return anyPending;
+    }
+
     static bool readHermite(const AudioBuffer& buf, double pos, bool rev, float& outL, float& outR) {
         size_t n = buf.numFrames();
         if (n < 4) return false;
@@ -1042,16 +1693,14 @@ private:
         int i1 = std::min(static_cast<int>(idxF), static_cast<int>(n - 1));
         float t = static_cast<float>(idxF - static_cast<double>(i1));
         if (t <= 1e-6f) {
-            outL = buf.left[i1];
-            outR = buf.right[i1];
+            outL = buf.sampleL(static_cast<size_t>(i1));
+            outR = buf.sampleR(static_cast<size_t>(i1));
             return true;
         }
         int i0 = std::max(0, i1 - 1);
         int i2 = std::min(static_cast<int>(n - 1), i1 + 1);
         int i3 = std::min(static_cast<int>(n - 1), i1 + 2);
 
-        const float* lPtr = buf.left.data();
-        const float* rPtr = buf.right.data();
         auto hermite = [&](const float* ch) -> float {
             float y0 = ch[i0], y1 = ch[i1], y2 = ch[i2], y3 = ch[i3];
             float c0 = y1;
@@ -1060,12 +1709,15 @@ private:
             float c3 = 0.5f * (y3 - y0) + 1.5f * (y1 - y2);
             return ((c3 * t + c2) * t + c1) * t + c0;
         };
-        outL = hermite(lPtr);
-        outR = hermite(rPtr);
+        outL = hermite(buf.left.data());
+        outR = buf.isMono ? outL : hermite(buf.right.data());
         return true;
     }
 
-    int selectVelocityLayer(const SlotConfig& s, float shapedVel) const {
+    int selectVelocityLayer(const SlotConfig& s, int vel127, int* outXfadeNeighbor = nullptr, float* outXfadeWeight = nullptr) const {
+        if (outXfadeNeighbor) *outXfadeNeighbor = -1;
+        if (outXfadeWeight) *outXfadeWeight = 0.0f;
+
         int populated[kMaxVelLayers];
         int popCount = 0;
         for (int vl = 0; vl < kMaxVelLayers; ++vl) {
@@ -1074,21 +1726,112 @@ private:
         if (popCount == 0) return 0;
         if (popCount == 1) return populated[0];
 
-        int bucket = std::clamp(static_cast<int>(shapedVel * static_cast<float>(kMaxVelLayers)), 0, kMaxVelLayers - 1);
-        if (!s.velLayers[bucket].rrs.empty()) return bucket;
+        int bucket = 0;
+        if (vel127 > s.velSplits[2]) bucket = 3;
+        else if (vel127 > s.velSplits[1]) bucket = 2;
+        else if (vel127 > s.velSplits[0]) bucket = 1;
+        else bucket = 0;
 
-        int bestVl = populated[0];
-        int bestDist = std::abs(bestVl - bucket);
-        for (int i = 1; i < popCount; ++i) {
-            int d = std::abs(populated[i] - bucket);
-            if (d < bestDist) { bestDist = d; bestVl = populated[i]; }
+        int chosen = bucket;
+        if (s.velLayers[bucket].rrs.empty()) {
+            chosen = populated[0];
+            int bestDist = std::abs(chosen - bucket);
+            for (int i = 1; i < popCount; ++i) {
+                int d = std::abs(populated[i] - bucket);
+                if (d < bestDist) { bestDist = d; chosen = populated[i]; }
+            }
         }
-        return bestVl;
+
+        // Optional Velocity Crossfade (+/- 6 MIDI velocity units around split points)
+        if (s.velXfade && outXfadeNeighbor && outXfadeWeight) {
+            constexpr float kXfadeHalf = 6.0f;
+            if (chosen < 3 && !s.velLayers[chosen + 1].rrs.empty()) {
+                float dist = static_cast<float>(s.velSplits[chosen] - vel127);
+                if (dist >= 0.0f && dist < kXfadeHalf) {
+                    *outXfadeNeighbor = chosen + 1;
+                    *outXfadeWeight = 0.5f * (1.0f - dist / kXfadeHalf);
+                }
+            }
+            if (*outXfadeNeighbor < 0 && chosen > 0 && !s.velLayers[chosen - 1].rrs.empty()) {
+                float dist = static_cast<float>(vel127 - s.velSplits[chosen - 1]);
+                if (dist >= 0.0f && dist < kXfadeHalf) {
+                    *outXfadeNeighbor = chosen - 1;
+                    *outXfadeWeight = 0.5f * (1.0f - dist / kXfadeHalf);
+                }
+            }
+        }
+        return chosen;
     }
 
-    void spawnVoice(int slotIdx, int midiNote, float vel) {
+    void fireSlotHitLocked(int slotIdx, int midiNote, float vel01) {
         auto& s = slots_[slotIdx];
         if (!s.hasAnySample()) return;
+
+        // Per-key VOICE CANCEL: fade out existing voices on THIS slot in 5 ms
+        if (s.perf.voiceCancel || s.loopMode != LoopMode::Off) {
+            float dec = 1.0f / std::max(1.0f, sr_ * 0.005f);
+            for (auto& v : voices_) {
+                if (v.active && v.slotIndex == slotIdx) {
+                    v.choking = true;
+                    v.chokeDec = dec;
+                }
+            }
+        }
+
+        int vel127 = std::clamp(static_cast<int>(std::round(vel01 * 127.0f)), 1, 127);
+        int xfadeNeighbor = -1;
+        float xfadeWeight = 0.0f;
+        int vlIdx = selectVelocityLayer(s, vel127, &xfadeNeighbor, &xfadeWeight);
+
+        if (xfadeNeighbor >= 0 && xfadeWeight > 0.02f) {
+            float gMain = std::sqrt(1.0f - xfadeWeight);
+            float gNbr  = std::sqrt(xfadeWeight);
+            spawnVoice(slotIdx, midiNote, vel01, vlIdx, gMain, false);
+            spawnVoice(slotIdx, midiNote, vel01, xfadeNeighbor, gNbr, true);
+        } else {
+            spawnVoice(slotIdx, midiNote, vel01, vlIdx, 1.0f, false);
+        }
+    }
+
+    void spawnVoice(int slotIdx, int midiNote, float vel, int vlIdx, float layerMixGain, bool isXfadeSecondary) {
+        auto& s = slots_[slotIdx];
+        auto& layer = s.velLayers[vlIdx];
+        int numRRs = static_cast<int>(layer.rrs.size());
+        if (numRRs <= 0) return;
+
+        // Smart Neighbor-Borrow: when KEY FAKE RR is ON and this layer has only 1 RR,
+        // borrow an adjacent populated velocity layer on alternating hits with RMS gain matching!
+        int actualVl = vlIdx;
+        float borrowGainMatch = 1.0f;
+        if (!isXfadeSecondary && s.fakeRR && params_.globalRR && numRRs == 1 && s.loopMode == LoopMode::Off) {
+            int altVl = -1;
+            if (vlIdx > 0 && !s.velLayers[vlIdx - 1].rrs.empty()) altVl = vlIdx - 1;
+            else if (vlIdx < kMaxVelLayers - 1 && !s.velLayers[vlIdx + 1].rrs.empty()) altVl = vlIdx + 1;
+            if (altVl >= 0) {
+                int bStep = s.neighborStep;
+                s.neighborStep = (s.neighborStep + 1) & 1;
+                if (bStep == 1) {
+                    auto origPrim = layer.rrs[0].primarySource();
+                    auto altPrim  = s.velLayers[altVl].rrs[0].primarySource();
+                    if (origPrim && altPrim && altPrim->rmsLevel > 1e-4f && origPrim->rmsLevel > 1e-4f) {
+                        actualVl = altVl;
+                        borrowGainMatch = std::clamp(origPrim->rmsLevel / altPrim->rmsLevel, 0.55f, 1.85f);
+                    }
+                }
+            }
+        }
+
+        auto& useLayer = s.velLayers[actualVl];
+        int useNumRRs = static_cast<int>(useLayer.rrs.size());
+        if (useNumRRs <= 0) return;
+
+        int chosenRR = 0;
+        if (params_.globalRR && useNumRRs > 1) {
+            chosenRR = useLayer.rrState.next(useNumRRs, rngState_);
+        }
+        const auto& mm = useLayer.rrs[static_cast<size_t>(chosenRR)];
+        auto prim = mm.primarySource();
+        if (!prim || prim->numFrames() < 4) return;
 
         Voice* target = nullptr;
         uint64_t oldestAge = UINT64_MAX;
@@ -1098,25 +1841,8 @@ private:
         }
         if (!target) return;
 
-        int vlIdx = selectVelocityLayer(s, vel);
-        auto& layer = s.velLayers[vlIdx];
-        int numRRs = static_cast<int>(layer.rrs.size());
-        if (numRRs <= 0) return;
-
-        int chosenRR = 0;
-        if (numRRs == 2) {
-            chosenRR = (layer.lastRRIdx == 0) ? 1 : 0;
-        } else if (numRRs > 2) {
-            rngState_ = rngState_ * 1664525u + 1013904223u;
-            int pick = static_cast<int>((rngState_ >> 16) % static_cast<uint32_t>(numRRs));
-            chosenRR = (pick == layer.lastRRIdx) ? ((pick + 1) % numRRs) : pick;
-        }
-        layer.lastRRIdx = chosenRR;
-        const auto& mm = layer.rrs[static_cast<size_t>(chosenRR)];
-        auto prim = mm.primarySource();
-        if (!prim || prim->numFrames() < 4) return;
-
-        float rrStrength  = s.fakeRR  ? ((numRRs <= 2) ? 1.0f : 0.45f) : 0.0f;
+        // Noticeable Musical Fake RR & Fake Vel strength
+        float rrStrength  = (s.fakeRR && s.loopMode == LoopMode::Off) ? ((useNumRRs <= 2) ? 1.0f : 0.38f) : 0.0f;
         float velStrength = s.fakeVel ? 1.0f : 0.0f;
         bool enableFakeMics = params_.globalFakeMic;
 
@@ -1125,27 +1851,29 @@ private:
         v.releasing = false;
         v.choking = false;
         v.slotIndex = slotIdx;
-        v.velLayerIndex = vlIdx;
+        v.velLayerIndex = actualVl;
         v.rrIndex = chosenRR;
         v.midiNote = midiNote;
-        v.chokeGroup = s.chokeGroup;
         v.reverse = s.reverse;
-        v.oneShot = s.oneShot;
+        v.loopMode = s.loopMode;
         v.micBufs = mm.mics;
         v.primaryBuf = prim;
+        v.isMono = prim->isMono || (prim->right.size() != prim->left.size());
         v.primL = prim->left.data();
-        v.primR = prim->right.data();
+        v.primR = v.isMono ? prim->left.data() : prim->right.data();
         v.primLen = prim->numFrames();
-        v.slotGain = s.gain;
         v.stageDepth = s.stageY;
+        v.stageEnabled = params_.stageOn;
         v.chokeFade = 1.0f;
         v.elapsedHostSamples = 0.0;
         v.age = ++voiceCounter_;
 
-        lastVoiceSlot_.store(slotIdx, std::memory_order_relaxed);
-        lastVoiceVel_.store(vlIdx, std::memory_order_relaxed);
-        lastVoiceRR_.store(chosenRR, std::memory_order_relaxed);
-        voiceSeq_.fetch_add(1, std::memory_order_relaxed);
+        if (!isXfadeSecondary) {
+            lastVoiceSlot_.store(slotIdx, std::memory_order_relaxed);
+            lastVoiceVel_.store(vlIdx, std::memory_order_relaxed);
+            lastVoiceRR_.store(chosenRR, std::memory_order_relaxed);
+            voiceSeq_.fetch_add(1, std::memory_order_relaxed);
+        }
 
         idleSamples_ = 0;
         idleSleeping_.store(false, std::memory_order_relaxed);
@@ -1157,11 +1885,24 @@ private:
         v.fadeInFrames  = std::clamp(static_cast<double>(mm.fadeInNorm), 0.0, 0.5) * regLen;
         v.fadeOutFrames = std::clamp(static_cast<double>(mm.fadeOutNorm), 0.0, 0.5) * regLen;
 
-        if (std::fabs(s.stageX) < 0.005f) {
+        // 8-Step Left/Right Hand Acoustic Fake RR Modeling
+        static constexpr float kStartMs[8]    = { 0.0f, 0.8f, 1.6f, 0.3f, 1.2f, 2.0f, 0.6f, 1.4f };
+        static constexpr float kFormantHz[8]  = { 340.0f, 680.0f, 480.0f, 950.0f, 390.0f, 780.0f, 560.0f, 1150.0f };
+        static constexpr float kFormantDb[8]  = { 2.8f, -2.6f, 2.2f, -2.4f, -2.8f, 2.5f, -2.0f, 2.4f };
+        static constexpr float kShelfDb[8]    = { 2.8f, -2.6f, 1.8f, -2.2f, -3.0f, 2.4f, -1.6f, 2.6f };
+        static constexpr float kPitchCents[8] = { 0.0f, 14.0f, -16.0f, 11.0f, -19.0f, 17.0f, -12.0f, 21.0f };
+        static constexpr float kPanNudge[8]   = { -0.045f, 0.045f, -0.035f, 0.040f, -0.040f, 0.035f, -0.030f, 0.045f };
+        static constexpr float kGainNudge[8]  = { 1.0f, 0.93f, 1.06f, 0.95f, 1.04f, 0.92f, 1.05f, 0.96f };
+
+        int step = s.fakeRRStep;
+        if (!isXfadeSecondary) s.fakeRRStep = (s.fakeRRStep + 1) & 7;
+
+        float effStageX = std::clamp(s.stageX + ((rrStrength > 0.01f) ? (kPanNudge[step] * rrStrength) : 0.0f), -1.0f, 1.0f);
+        if (std::fabs(effStageX) < 0.005f) {
             v.panL = 0.70710678f;
             v.panR = 0.70710678f;
         } else {
-            float pan01 = (s.stageX + 1.0f) * 0.5f;
+            float pan01 = (effStageX + 1.0f) * 0.5f;
             v.panL = std::cos(pan01 * kPi * 0.5f);
             v.panR = std::sin(pan01 * kPi * 0.5f);
         }
@@ -1177,61 +1918,97 @@ private:
         if (v.useToneEq) {
             v.toneLowL.setPeaking(sr_, 110.0f, 0.8f, s.toneLowDb);
             v.toneLowR.setPeaking(sr_, 110.0f, 0.8f, s.toneLowDb);
-            v.toneHiL.setPeaking(sr_, 6500.0f, 0.8f, s.toneHighDb);
-            v.toneHiR.setPeaking(sr_, 6500.0f, 0.8f, s.toneHighDb);
+            v.toneHiL.setHighShelf(sr_, 5500.0f, s.toneHighDb);
+            v.toneHiR.setHighShelf(sr_, 5500.0f, s.toneHighDb);
             v.toneLowL.reset(); v.toneLowR.reset(); v.toneHiL.reset(); v.toneHiR.reset();
         }
 
-        static constexpr float kStartMs[6]    = { 0.0f, 1.1f, 2.3f, 0.5f, 1.8f, 3.0f };
-        static constexpr float kFormantHz[6]  = { 320.0f, 540.0f, 760.0f, 430.0f, 920.0f, 620.0f };
-        static constexpr float kFormantDb[6]  = { 1.8f, -1.6f, 1.5f, -1.2f, 1.3f, -1.7f };
-        static constexpr float kPitchCents[6] = { 0.0f, 3.5f, -3.0f, 2.0f, -2.5f, 1.5f };
-        int step = s.fakeRRStep;
-        s.fakeRRStep = (s.fakeRRStep + 1) % 6;
-
+        // Pitch: User Pitch + Fake RR Cents + Subtle Fake Velocity Pitch-Drop on soft hits
         double sampleRateRatio = static_cast<double>(prim->sampleRate) / static_cast<double>(sr_);
         double centsOffset = (rrStrength > 0.01f) ? (kPitchCents[step] * rrStrength) : 0.0;
+        if (velStrength > 0.01f && vel < 0.50f) {
+            centsOffset -= (1.0 - (vel / 0.50)) * 22.0 * velStrength;
+        }
         double totalSemi = static_cast<double>(s.pitchSemitones) + centsOffset / 100.0;
         v.pitchRatio = (std::fabs(totalSemi) < 1e-4) ? sampleRateRatio : (sampleRateRatio * std::pow(2.0, totalSemi / 12.0));
         v.unitPitch = (std::fabs(v.pitchRatio - 1.0) < 1e-6);
 
-        double rrStartOffset = (rrStrength > 0.01f && !s.reverse) ? (kStartMs[step] * rrStrength * 0.001 * prim->sampleRate) : 0.0;
+        double rrStartOffset = (rrStrength > 0.01f && !s.reverse && s.loopMode == LoopMode::Off)
+            ? (kStartMs[step] * rrStrength * 0.001 * prim->sampleRate) : 0.0;
         v.playPos = std::min(v.endFrame - 4.0, v.startFrame + rrStartOffset);
 
-        v.useFormant = (rrStrength > 0.05f);
-        if (v.useFormant) {
-            v.formantL.setPeaking(sr_, kFormantHz[step], 1.1f, kFormantDb[step] * rrStrength);
-            v.formantR.setPeaking(sr_, kFormantHz[step], 1.1f, kFormantDb[step] * rrStrength);
-            v.formantL.reset(); v.formantR.reset();
+        // Initialize BPM-Sync Loop state
+        v.syncXfade = 1.0f;
+        v.syncXfadeInc = 1.0f / std::max(16.0f, sr_ * 0.005f); // 5ms seamless crossfade
+        v.syncPrevPlayPos = v.playPos;
+        if (s.loopMode == LoopMode::BpmSync) {
+            float bars = syncBarIndexToBars(s.syncBarIdx);
+            float mult = (s.syncRateIdx == 0) ? 0.5f : ((s.syncRateIdx == 2) ? 2.0f : 1.0f);
+            v.syncNumSlices = std::clamp(static_cast<int>(std::round(bars * 8.0f)), 4, 64);
+            v.syncCurSlice = 0;
+            v.syncSliceLenSrc = regLen / static_cast<double>(v.syncNumSlices);
+            double curBpm = std::max(30.0, hostBpm_.load(std::memory_order_relaxed));
+            double targetLoopSec = (bars * 4.0 * 60.0) / std::max(30.0, curBpm * mult);
+            v.syncSliceLenHost = std::max(32.0, (targetLoopSec * static_cast<double>(sr_)) / static_cast<double>(v.syncNumSlices));
+            v.syncSliceClock = 0.0;
+            v.playPos = v.startFrame;
         }
 
-        v.velGain = std::pow(vel, 1.35f);
-        v.baseGain = v.velGain * v.slotGain;
+        v.useFormant = (rrStrength > 0.05f);
+        v.useRrShelf = (rrStrength > 0.05f);
+        if (v.useFormant) {
+            v.formantL.setPeaking(sr_, kFormantHz[step], 1.15f, kFormantDb[step] * rrStrength);
+            v.formantR.setPeaking(sr_, kFormantHz[step], 1.15f, kFormantDb[step] * rrStrength);
+            v.formantL.reset(); v.formantR.reset();
+            v.rrShelfL.setHighShelf(sr_, 3800.0f, kShelfDb[step] * rrStrength);
+            v.rrShelfR.setHighShelf(sr_, 3800.0f, kShelfDb[step] * rrStrength);
+            v.rrShelfL.reset(); v.rrShelfR.reset();
+        }
 
-        float extraAttackMs = (velStrength > 0.01f) ? ((1.0f - vel) * 8.5f * velStrength) : 0.0f;
+        float velGain = std::pow(vel, 1.35f);
+        float rrMicroGain = (rrStrength > 0.01f) ? (1.0f + (kGainNudge[step] - 1.0f) * rrStrength) : 1.0f;
+        v.baseGain = velGain * s.gain * mm.normGain * rrMicroGain * borrowGainMatch * layerMixGain;
+
+        // Attack + noticeable Fake Velocity Soft-Attack shaping (+8..22 ms on soft hits)
+        float extraAttackMs = (velStrength > 0.01f && vel < 0.70f)
+            ? (std::pow(1.0f - (vel / 0.70f), 1.4f) * 22.0f * velStrength) : 0.0f;
         float totalAttackMs = std::max(0.2f, s.attackMs + extraAttackMs);
         double attSamples = sr_ * totalAttackMs * 0.001;
         v.attackInc = (attSamples <= 1.0) ? 1.0f : static_cast<float>(1.0 / attSamples);
 
-        // Natural Exponential Percussion Release: reaches -60 dB (0.001) in releaseMs
-        double relSamples = std::max(16.0, static_cast<double>(sr_) * std::max(10.0f, s.releaseMs) * 0.001);
-        v.releaseMul = fastExp(-6.907755f / static_cast<float>(relSamples));
-        v.releaseStartFrame = std::max(attSamples * 0.5, relSamples * 0.25);
-        if (s.releaseMs >= 3800.0f) {
+        // FIXED Responsive Percussion Decay Envelope:
+        // >= 3500 ms = FULL (never cuts sample early)
+        // < 3500 ms = starts exponential decay IMMEDIATELY after attack, reaching -60 dB in releaseMs!
+        if (s.releaseMs >= 3500.0f || s.loopMode != LoopMode::Off) {
             v.releaseStartFrame = 1e12;
+            v.releaseMul = 0.9999f;
+        } else {
+            double relSamples = std::max(32.0, static_cast<double>(sr_) * std::max(15.0f, s.releaseMs) * 0.001);
+            v.releaseMul = fastExp(-6.907755f / static_cast<float>(relSamples));
+            v.releaseStartFrame = attSamples;
         }
         v.envVal = (attSamples <= 1.0) ? 1.0f : 0.0f;
 
-        v.useVelLpf = (velStrength > 0.05f && vel < 0.92f);
+        // Acoustic Dynamic Fake Velocity Modeling:
+        // Soft hits: deep LPF 850 Hz .. 4200 Hz (unmistakably softer & darker!)
+        // Hard hits: +3.5 dB stick crack @ 4.2 kHz + warm punch saturation!
+        v.useVelLpf = (velStrength > 0.05f && vel < 0.85f);
         if (v.useVelLpf) {
-            float cutoff = 2200.0f + std::pow(vel, 1.8f) * 17500.0f;
-            float blendedCutoff = 19500.0f * (1.0f - velStrength) + cutoff * velStrength;
-            v.velLpfL.setLowPass(sr_, blendedCutoff); v.velLpfR.setLowPass(sr_, blendedCutoff);
+            float u = std::clamp(vel / 0.85f, 0.0f, 1.0f);
+            float cutoff = 850.0f * std::pow(20.0f, u * u); // 850 Hz (vel 0) .. 17 kHz (vel 0.85)
+            v.velLpfL.setLowPass(sr_, cutoff, 0.75f);
+            v.velLpfR.setLowPass(sr_, cutoff, 0.75f);
             v.velLpfL.reset(); v.velLpfR.reset();
         }
-        v.velDrive = (vel > 0.72f) ? ((vel - 0.72f) * 3.0f * velStrength) : 0.0f;
+        v.useVelCrack = (velStrength > 0.05f && vel > 0.72f);
+        if (v.useVelCrack) {
+            float crackDb = ((vel - 0.72f) / 0.28f) * 3.8f * velStrength;
+            v.velCrackL.setPeaking(sr_, 4200.0f, 1.0f, crackDb);
+            v.velCrackR.setPeaking(sr_, 4200.0f, 1.0f, crackDb);
+            v.velCrackL.reset(); v.velCrackR.reset();
+        }
+        v.velDrive = (vel > 0.72f) ? (((vel - 0.72f) / 0.28f) * 1.15f * velStrength) : 0.0f;
 
-        // Prevent double-playback when a single Sub/Room/Hall file is the primarySource
         v.hasRealRoom = mm.hasMic(MicBus::Room) && (mm.mics[1] != prim);
         v.hasRealHall = mm.hasMic(MicBus::Hall) && (mm.mics[2] != prim);
         v.hasRealSub  = mm.hasMic(MicBus::Sub)  && (mm.mics[3] != prim);
@@ -1248,7 +2025,7 @@ private:
                 for (const auto& it : s.velLayers[vl].rrs) {
                     for (int m = 0; m < 4; ++m) {
                         if (it.mics[static_cast<size_t>(m)])
-                            bytes += it.mics[static_cast<size_t>(m)]->numFrames() * 2 * sizeof(float);
+                            bytes += it.mics[static_cast<size_t>(m)]->ramBytes();
                     }
                 }
             }
@@ -1257,14 +2034,18 @@ private:
     }
 
     float sr_ = 44100.0f;
+    std::atomic<double> hostBpm_{120.0};
     EngineParams params_;
     std::array<SlotConfig, kTotalSlots> slots_;
     std::array<Voice, kMaxVoices> voices_;
+    std::array<ScheduledHit, 64> schedHits_;
+    std::array<HeldPerfState, 16> heldPerfs_;
     std::array<std::atomic<int>, 128> notePlaying_{};
 
     std::atomic<int> activeVoices_{0};
     std::atomic<uint64_t> totalRamBytes_{0};
     std::atomic<bool> idleSleeping_{true};
+    std::atomic<int> lastMidiVel127_{100};
     int idleSamples_ = 1000000;
     bool wasRoomRun_ = false;
     bool wasHallRun_ = false;
@@ -1277,7 +2058,6 @@ private:
     uint32_t rngState_ = 0x9E3779B9u;
     std::mutex stateMutex_;
 
-    // Pre-allocated block-processing scratch buffers
     std::vector<float> scratchCloseL_, scratchCloseR_;
     std::vector<float> scratchRoomRealL_, scratchRoomRealR_, scratchSendRoomL_, scratchSendRoomR_;
     std::vector<float> scratchHallRealL_, scratchHallRealR_, scratchSendHallL_, scratchSendHallR_;

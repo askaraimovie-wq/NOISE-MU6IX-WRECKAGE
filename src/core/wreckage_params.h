@@ -5,7 +5,7 @@
 namespace NoiseMu6ix {
 
 enum ParamIDs : uint32_t {
-    // 4-Bus Mixer Faders (normalized 0..1 mapped to -60.0 dB .. +6.0 dB with 0.0 dB center)
+    // 4-Bus Mixer Faders (normalized 0..1 mapped to -60.0 dB .. +6.0 dB with 0.0 dB at 0.75)
     kParamBusCloseGain   = 100,
     kParamBusRoomGain    = 101,
     kParamBusHallGain    = 102,
@@ -67,11 +67,15 @@ enum ParamIDs : uint32_t {
     kParamRevHighCut     = 256,
     kParamRevMix         = 257,
 
-    // Global Master & Global Fake Mic (Fake RR & Fake Vel are Per-Key)
+    // Global Master, Stage, Performance & FX Lock
     kParamLimiterOn      = 260,
     kParamMonoBass       = 261,
     kParamVelCurve       = 262,
     kParamGlobalFakeMic  = 265,
+    kParamStageOn        = 266, // 1 = 3D Stage active, 0 = Raw Dry Bypass
+    kParamLockFx         = 267, // 1 = Lock Master FX & PUNISH across preset changes
+    kParamGlobalRR       = 268, // 1 = Round Robin enabled globally
+    kParamGlobalVelRand  = 269, // 1 = Global subtle velocity humanize
 
     // Signature PUNISH Bar
     kParamPunishOn       = 300,
@@ -80,7 +84,11 @@ enum ParamIDs : uint32_t {
 
     // UI Preferences
     kParamThemeIndex     = 400, // Default 0 = PAPER SKETCH
-    kParamUiZoom         = 401  // Default 2 = 100%
+    kParamUiZoom         = 401, // Default 2 = 100%
+
+    // VST3 IMidiMapping CC targets (ModWheel CC#1 & Expression CC#11)
+    kParamMidiModWheel   = 500,
+    kParamMidiExpression = 501
 };
 
 enum class MicBus : uint8_t {
@@ -103,20 +111,34 @@ enum class VelocityCurve : uint8_t {
     Hard   = 2
 };
 
+enum class LoopMode : uint8_t {
+    Off     = 0,
+    BpmSync = 1,
+    Free    = 2
+};
+
+enum class PerfMode : uint8_t {
+    Cresc  = 0,
+    Swell  = 1,
+    Flam   = 2,
+    Roll   = 3,
+    Repeat = 4
+};
+
 constexpr int kNumBanks        = 3;
 constexpr int kSlotsPerBank    = 12;
 constexpr int kTotalSlots      = kNumBanks * kSlotsPerBank; // 36 slots (C3..B5)
 constexpr int kBaseMidiNote    = 48; // C3
 constexpr int kMaxVoices       = 128;
-constexpr int kMaxRoundRobins  = 9;  // Hard limit = 9 RRs per key
+constexpr int kMaxRoundRobins  = 9;  // Hard limit = 9 RRs per velocity layer
 constexpr int kMaxVelLayers    = 4;  // Hard limit = 4 Velocity Layers per key
 constexpr int kBaseUiSize      = 840;
 constexpr int kWavePeakBins    = 256;
 
 // dB Gain mapping:
-// norm = 0.0 -> -60.0 dB (silent floor)
-// norm = 0.75 -> 0.0 dB (Unity gain center, generous minus range below, +6.0 dB boost above)
-// norm = 1.0 -> +6.0 dB
+// norm = 0.0  -> -60.0 dB (silent floor)
+// norm = 0.75 -> 0.0 dB (Unity gain center)
+// norm = 1.0  -> +6.0 dB
 inline float gainNormToDb(float norm01) {
     float n = (norm01 < 0.0f) ? 0.0f : ((norm01 > 1.0f) ? 1.0f : norm01);
     if (n <= 0.001f) return -60.0f;
@@ -139,7 +161,6 @@ inline float gainDbToNorm(float db) {
 inline float gainDbToLinear(float db) {
     if (db <= -59.5f) return 0.0f;
     float p = db / 20.0f;
-    // Fast 2^(p * log2(10)) without heavy pow overhead
     float x = p * 3.3219280948873626f;
     int xi = static_cast<int>(x);
     if (x < static_cast<float>(xi)) --xi;
@@ -154,19 +175,43 @@ inline float gainDbToLinear(float db) {
     return scale * poly;
 }
 
-// Exact Logarithmic Release mapping: 0.0 -> 10.0 ms, 0.5 -> 200.0 ms, 1.0 -> 4000.0 ms
+// Responsive Logarithmic Percussion Decay mapping:
+// 0.0 -> 15 ms (ultra tight)
+// 0.5 -> 210 ms (tight snare/tom)
+// 0.98 -> 2850 ms (long tail)
+// >= 0.99 -> 4000 ms (FULL - plays entire sample naturally without forced decay)
 inline float releaseNormToMs(float norm01) {
     float n = (norm01 < 0.0f) ? 0.0f : ((norm01 > 1.0f) ? 1.0f : norm01);
-    if (n <= 0.001f) return 10.0f;
-    if (n >= 0.999f) return 4000.0f;
-    return 10.0f * std::pow(400.0f, n);
+    if (n <= 0.001f) return 15.0f;
+    if (n >= 0.99f)  return 4000.0f;
+    float u = n / 0.99f;
+    return 15.0f * std::pow(200.0f, u); // 15 ms .. 3000 ms
 }
 
 inline float releaseMsToNorm(float ms) {
-    if (ms <= 10.0f) return 0.0f;
-    if (ms >= 4000.0f) return 1.0f;
-    float n = std::log2(ms / 10.0f) / 8.64385619f;
-    return (n < 0.0f) ? 0.0f : ((n > 1.0f) ? 1.0f : n);
+    if (ms <= 15.0f) return 0.0f;
+    if (ms >= 3500.0f) return 1.0f;
+    float u = std::log(std::fmin(3000.0f, ms) / 15.0f) / std::log(200.0f);
+    float n = u * 0.99f;
+    return (n < 0.0f) ? 0.0f : ((n > 0.989f) ? 0.989f : n);
+}
+
+inline float syncBarIndexToBars(int idx) {
+    static constexpr float kBars[5] = { 0.5f, 1.0f, 2.0f, 4.0f, 8.0f };
+    if (idx < 0) idx = 0;
+    if (idx > 4) idx = 4;
+    return kBars[idx];
+}
+
+inline int barsToSyncBarIndex(float bars) {
+    static constexpr float kBars[5] = { 0.5f, 1.0f, 2.0f, 4.0f, 8.0f };
+    int best = 1;
+    float bestDist = 1e9f;
+    for (int i = 0; i < 5; ++i) {
+        float d = std::fabs(bars - kBars[i]);
+        if (d < bestDist) { bestDist = d; best = i; }
+    }
+    return best;
 }
 
 } // namespace NoiseMu6ix

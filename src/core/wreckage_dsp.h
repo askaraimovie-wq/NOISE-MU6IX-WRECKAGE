@@ -125,6 +125,23 @@ struct Biquad {
         a2 = (1.0f - alpha / A) / a0;
     }
 
+    void setHighShelf(float sr, float freq, float gainDb) {
+        freq = std::clamp(freq, 200.0f, sr * 0.44f);
+        float A = fastPow10(gainDb / 40.0f);
+        float w0 = 2.0f * kPi * freq / sr;
+        float c = std::cos(w0), s = std::sin(w0);
+        float sqA = std::sqrt(std::max(0.01f, A));
+        float alpha = s * 0.70710678f;
+        float ap1 = A + 1.0f, am1 = A - 1.0f;
+        float twoSqAAlpha = 2.0f * sqA * alpha;
+        float a0 = ap1 - am1 * c + twoSqAAlpha;
+        b0 = (A * (ap1 + am1 * c + twoSqAAlpha)) / a0;
+        b1 = (-2.0f * A * (am1 + ap1 * c)) / a0;
+        b2 = (A * (ap1 + am1 * c - twoSqAAlpha)) / a0;
+        a1 = (2.0f * (am1 - ap1 * c)) / a0;
+        a2 = (ap1 - am1 * c - twoSqAAlpha) / a0;
+    }
+
     inline float process(float x) {
         float y = b0 * x + z1;
         z1 = flushDenormal(b1 * x - a1 * y + z2);
@@ -166,6 +183,10 @@ public:
         preBufL_.assign(static_cast<size_t>(maxPreSamples_), 0.0f);
         preBufR_.assign(static_cast<size_t>(maxPreSamples_), 0.0f);
         preIdx_ = 0;
+        erTap_[0] = std::clamp(static_cast<int>(sr_ * 0.0063f), 1, maxPreSamples_ - 1);
+        erTap_[1] = std::clamp(static_cast<int>(sr_ * 0.0114f), 1, maxPreSamples_ - 1);
+        erTap_[2] = std::clamp(static_cast<int>(sr_ * 0.0171f), 1, maxPreSamples_ - 1);
+        erTap_[3] = std::clamp(static_cast<int>(sr_ * 0.0233f), 1, maxPreSamples_ - 1);
 
         static constexpr float diffMsL[4] = { 4.3f, 6.7f, 10.1f, 14.9f };
         static constexpr float diffMsR[4] = { 4.7f, 7.1f, 10.7f, 15.7f };
@@ -220,10 +241,18 @@ public:
     }
 
     inline void process(float inL, float inR, float& outL, float& outR) {
-        int readIdx = preIdx_ - preDelaySamples_;
-        if (readIdx < 0) readIdx += maxPreSamples_;
-        float pdL = preBufL_[readIdx];
-        float pdR = preBufR_[readIdx];
+        auto tapPre = [&](const std::vector<float>& buf, int dSamp) -> float {
+            int r = preIdx_ - dSamp;
+            while (r < 0) r += maxPreSamples_;
+            return buf[static_cast<size_t>(r % maxPreSamples_)];
+        };
+        float pdL = tapPre(preBufL_, preDelaySamples_);
+        float pdR = tapPre(preBufR_, preDelaySamples_);
+        // Subtle stereo Early Reflections (6ms, 11ms, 17ms, 23ms) for cinematic room depth
+        float erL = 0.22f * tapPre(preBufL_, erTap_[0]) + 0.16f * tapPre(preBufR_, erTap_[1])
+                  - 0.12f * tapPre(preBufL_, erTap_[2]) + 0.09f * tapPre(preBufR_, erTap_[3]);
+        float erR = 0.22f * tapPre(preBufR_, erTap_[0]) + 0.16f * tapPre(preBufL_, erTap_[1])
+                  + 0.12f * tapPre(preBufR_, erTap_[2]) - 0.09f * tapPre(preBufL_, erTap_[3]);
         preBufL_[preIdx_] = inL;
         preBufR_[preIdx_] = inR;
         if (++preIdx_ >= maxPreSamples_) preIdx_ = 0;
@@ -274,8 +303,8 @@ public:
             if (++idx_[i] >= activeLen_[i]) idx_[i] = 0;
         }
 
-        float rawL = 0.62f * (d[0] + d[2] - d[4] + d[6]);
-        float rawR = 0.62f * (d[1] - d[3] + d[5] - d[7]);
+        float rawL = 0.58f * (d[0] + d[2] - d[4] + d[6]) + erL * 0.45f;
+        float rawR = 0.58f * (d[1] - d[3] + d[5] - d[7]) + erR * 0.45f;
         outL = lpL_.process(hpL_.process(rawL));
         outR = lpR_.process(hpR_.process(rawR));
     }
@@ -285,6 +314,7 @@ private:
     int maxPreSamples_ = 11025;
     int preDelaySamples_ = 352;
     int preIdx_ = 0;
+    int erTap_[4] = { 256, 480, 720, 980 };
     std::vector<float> preBufL_, preBufR_;
     std::array<AllPassDiffuser, 4> diffL_, diffR_;
     std::array<std::vector<float>, 8> lines_;

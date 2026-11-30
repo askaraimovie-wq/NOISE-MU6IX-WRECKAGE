@@ -14,6 +14,9 @@ struct ParsedSampleMeta {
     bool hasExplicitVel = false;
     bool hasExplicitRR  = false;
     bool hasExplicitMic = false;
+    bool isLoopSample   = false;
+    float detectedBpm   = 0.0f;
+    float detectedBars  = 0.0f;
     std::string cleanInstrumentName;
 };
 
@@ -40,6 +43,25 @@ public:
         if (std::regex_search(lower, m, rrRe)) {
             meta.rrIndex = std::clamp(std::stoi(m[1].str()) - 1, 0, kMaxRoundRobins - 1);
             meta.hasExplicitRR = true;
+        }
+
+        // Auto-BPM detection: e.g. "128bpm", "bpm128", "128_bpm", "96 bpm"
+        static const std::regex bpmRe1(R"((?:^|[\s_\-])([5-9][0-9]|1[0-9]{2}|2[0-4][0-9])[\s_\-]?bpm(?:$|[\s_\-]))");
+        static const std::regex bpmRe2(R"((?:^|[\s_\-])bpm[\s_\-]?([5-9][0-9]|1[0-9]{2}|2[0-4][0-9])(?:$|[\s_\-]))");
+        if (std::regex_search(lower, m, bpmRe1) || std::regex_search(lower, m, bpmRe2)) {
+            meta.detectedBpm = static_cast<float>(std::clamp(std::stoi(m[1].str()), 40, 260));
+            meta.isLoopSample = true;
+        }
+
+        // Auto-Bar detection: e.g. "1bar", "2bars", "4_bar", "8bar"
+        static const std::regex barRe(R"((?:^|[\s_\-])(1|2|4|8)[\s_\-]?bars?(?:$|[\s_\-]))");
+        if (std::regex_search(lower, m, barRe)) {
+            meta.detectedBars = static_cast<float>(std::stoi(m[1].str()));
+            meta.isLoopSample = true;
+        }
+        static const std::regex loopWordRe(R"((?:^|[\s_\-])(?:loop|lp|groove|rhythm)(?:$|[\s_\-]))");
+        if (std::regex_search(lower, m, loopWordRe)) {
+            meta.isLoopSample = true;
         }
 
         auto hasToken = [&](const std::regex& re) { return std::regex_search(lower, re); };
