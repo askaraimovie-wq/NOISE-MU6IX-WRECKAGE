@@ -169,7 +169,9 @@ struct SlotConfig {
     float toneLowDb = 0.0f;
     float toneHighDb = 0.0f;
     float attackMs = 0.0f;
-    float releaseMs = 4000.0f; // >= 3500 ms = FULL
+    float decayMs = 4000.0f;   // >= 3500 ms = FULL (no forced decay while held)
+    float releaseMs = 4000.0f; // >= 3500 ms = FULL (One-Shot); < 3500 ms = DirectWave/Kontakt Note-Off Release!
+    int   chokeGroup = 0;      // 0 = OFF, 1..4 = Cross-Key Choke Group
 
     // Per-Key Fake RR & Fake Velocity (Fake Mic stays Global)
     bool fakeRR  = false;
@@ -240,9 +242,11 @@ struct HeldPerfState {
 
 struct Voice {
     bool active = false;
+    bool decaying = false;
     bool releasing = false;
     bool choking = false;
     int slotIndex = 0;
+    int chokeGroup = 0;
     int velLayerIndex = 0;
     int rrIndex = 0;
     int midiNote = 0;
@@ -267,15 +271,19 @@ struct Voice {
     float  pitchSnapDecay = 0.996f;
     float  velSpaceSend = 1.0f;
 
-    // Transient-safe pitch-preserving BPM-Sync Loop state
+    // Glitch-Free BPM-Sync Loop state (BpmBeat + BpmPitch)
     int    syncNumSlices = 8;
     int    syncCurSlice = 0;
     double syncSliceLenSrc = 0.0;
     double syncSliceLenHost = 0.0;
     double syncSliceClock = 0.0;
+    double syncSliceEndFrame = 0.0;
+    double syncSliceFadeFrames = 660.0;
+    bool   syncSliceSilent = false;
     double syncPrevPlayPos = 0.0;
     float  syncXfade = 1.0f;
     float  syncXfadeInc = 0.01f;
+    double userPitchMul = 1.0;
 
     float baseGain = 1.0f; // velGain * slotGain * normGain * rrMicroGain * xfadeGain
     float panL = 0.70710678f, panR = 0.70710678f;
@@ -284,8 +292,10 @@ struct Voice {
 
     float envVal = 0.0f;
     float attackInc = 1.0f;
+    float decayMul = 0.9999f;
+    double decayStartFrame = 1e12;
     float releaseMul = 0.999f;
-    double releaseStartFrame = 1e12;
+    float noteOffReleaseMs = 4000.0f;
     double elapsedHostSamples = 0.0;
     float chokeFade = 1.0f;
     float chokeDec = 0.004f;
@@ -380,7 +390,9 @@ public:
         s.toneLowDb = 0.0f;
         s.toneHighDb = 0.0f;
         s.attackMs = 0.0f;
+        s.decayMs = 4000.0f;
         s.releaseMs = 4000.0f;
+        s.chokeGroup = 0;
         s.fakeRR = false;
         s.fakeVel = false;
         s.reverse = false;
@@ -676,7 +688,7 @@ public:
             s.stageY = 0.0f;
             s.fakeVel = true; // Pro 5-Layer Acoustic Fake Velocity ON by default
             if (meta.isLoopSample) {
-                s.loopMode = LoopMode::BpmSync;
+                s.loopMode = LoopMode::BpmBeat;
                 float bars = meta.detectedBars;
                 if (bars <= 0.0f && meta.detectedBpm > 0.0f && buf->sampleRate > 0) {
                     double durSec = static_cast<double>(buf->numFrames()) / static_cast<double>(buf->sampleRate);
@@ -740,11 +752,19 @@ public:
         for (auto& hp : heldPerfs_) {
             if (hp.active && hp.midiNote == midiNote) hp.active = false;
         }
-        // Stop looped voices smoothly on Note-Off (25ms fade)
+        // DirectWave / Kontakt style Note-Off Release:
+        // - Looped voices ALWAYS stop on Note-Off (using releaseMs if < 3500ms, else smooth 25ms)
+        // - Regular hits stop on Note-Off whenever RELEASE < FULL (< 3500ms); FULL = One-Shot!
         for (auto& v : voices_) {
-            if (v.active && v.loopMode != LoopMode::Off && v.midiNote == midiNote) {
+            if (!v.active || v.midiNote != midiNote || v.releasing) continue;
+            if (v.loopMode != LoopMode::Off) {
                 v.releasing = true;
-                double fadeSamp = std::max(32.0, static_cast<double>(sr_) * 0.025);
+                float rMs = (v.noteOffReleaseMs < 3500.0f) ? std::max(5.0f, v.noteOffReleaseMs) : 25.0f;
+                double fadeSamp = std::max(32.0, static_cast<double>(sr_) * rMs * 0.001);
+                v.releaseMul = fastExp(-6.907755f / static_cast<float>(fadeSamp));
+            } else if (v.noteOffReleaseMs < 3500.0f) {
+                v.releasing = true;
+                double fadeSamp = std::max(32.0, static_cast<double>(sr_) * std::max(5.0f, v.noteOffReleaseMs) * 0.001);
                 v.releaseMul = fastExp(-6.907755f / static_cast<float>(fadeSamp));
             }
         }
@@ -859,7 +879,9 @@ public:
                     ",\"tl\":" + fmtFloatC(s.toneLowDb) +
                     ",\"th\":" + fmtFloatC(s.toneHighDb) +
                     ",\"a\":" + fmtFloatC(s.attackMs) +
+                    ",\"dc\":" + fmtFloatC(s.decayMs) +
                     ",\"r\":" + fmtFloatC(s.releaseMs) +
+                    ",\"cg\":" + std::to_string(s.chokeGroup) +
                     ",\"fr\":" + std::to_string(s.fakeRR ? 1 : 0) +
                     ",\"fv\":" + std::to_string(s.fakeVel ? 1 : 0) +
                     ",\"rv\":" + std::to_string(s.reverse ? 1 : 0) +
@@ -1033,7 +1055,15 @@ public:
                 readFltKey("\"tl\":", s.toneLowDb);
                 readFltKey("\"th\":", s.toneHighDb);
                 readFltKey("\"a\":", s.attackMs);
-                readFltKey("\"r\":", s.releaseMs);
+                if (chunk.find("\"dc\":") != std::string::npos) {
+                    readFltKey("\"dc\":", s.decayMs);
+                    readFltKey("\"r\":", s.releaseMs);
+                } else {
+                    readFltKey("\"r\":", s.decayMs);
+                    s.releaseMs = 4000.0f;
+                }
+                readIntKey("\"cg\":", s.chokeGroup);
+                s.chokeGroup = std::clamp(s.chokeGroup, 0, 4);
                 readBoolKey("\"fr\":", s.fakeRR);
                 readBoolKey("\"fv\":", s.fakeVel);
                 readBoolKey("\"rv\":", s.reverse);
@@ -1042,7 +1072,7 @@ public:
                 int lmInt = 0;
                 if (chunk.find("\"lm\":") != std::string::npos) {
                     readIntKey("\"lm\":", lmInt);
-                    s.loopMode = static_cast<LoopMode>(std::clamp(lmInt, 0, 2));
+                    s.loopMode = static_cast<LoopMode>(std::clamp(lmInt, 0, 3));
                 }
                 readIntKey("\"sb\":", s.syncBarIdx); s.syncBarIdx = std::clamp(s.syncBarIdx, 0, 4);
                 readIntKey("\"sr\":", s.syncRateIdx); s.syncRateIdx = std::clamp(s.syncRateIdx, 0, 2);
@@ -1218,13 +1248,20 @@ public:
             const float panL = stageActive ? v.panL : 0.70710678f;
             const float panR = stageActive ? v.panR : 0.70710678f;
 
-            // Update BPM-synced slice length dynamically if DAW tempo changed mid-loop!
-            if (v.loopMode == LoopMode::BpmSync) {
+            // Dynamically track DAW tempo for BPM-Synced loops (BpmBeat & BpmPitch)
+            double stepPitchRatio = v.pitchRatio;
+            if (v.loopMode == LoopMode::BpmBeat || v.loopMode == LoopMode::BpmPitch) {
                 const auto& sl = slots_[v.slotIndex];
                 float bars = syncBarIndexToBars(sl.syncBarIdx);
                 float mult = (sl.syncRateIdx == 0) ? 0.5f : ((sl.syncRateIdx == 2) ? 2.0f : 1.0f);
                 double targetLoopSec = (bars * 4.0 * 60.0) / std::max(30.0, curBpm * mult);
-                v.syncSliceLenHost = std::max(32.0, (targetLoopSec * static_cast<double>(sr_)) / static_cast<double>(v.syncNumSlices));
+                double targetLoopSamp = std::max(64.0, targetLoopSec * static_cast<double>(sr_));
+                if (v.loopMode == LoopMode::BpmBeat) {
+                    v.syncSliceLenHost = std::max(32.0, targetLoopSamp / static_cast<double>(v.syncNumSlices));
+                } else {
+                    stepPitchRatio = std::clamp((regionLen / targetLoopSamp) * v.userPitchMul, 0.125, 8.0);
+                    v.unitPitch = false;
+                }
             }
 
             for (int n = 0; n < N; ++n) {
@@ -1233,20 +1270,39 @@ public:
                     if (v.chokeFade <= 0.0f) { v.active = false; break; }
                 }
 
-                // Handle BPM-Sync & Free Loop wrapping
-                if (v.loopMode == LoopMode::BpmSync) {
+                float sliceEndFade = 1.0f;
+                // Handle BpmBeat (Glitch-Free Beat-Slice), BpmPitch (Smooth Tape Sync) & Free Loop
+                if (v.loopMode == LoopMode::BpmBeat) {
                     v.syncSliceClock += 1.0;
                     if (v.syncSliceClock >= v.syncSliceLenHost) {
                         v.syncSliceClock -= v.syncSliceLenHost;
                         v.syncPrevPlayPos = v.playPos;
+                        bool prevWasSilent = v.syncSliceSilent;
                         v.syncCurSlice = (v.syncCurSlice + 1) % v.syncNumSlices;
-                        v.playPos = v.startFrame + static_cast<double>(v.syncCurSlice) * v.syncSliceLenSrc;
-                        v.syncXfade = 0.0f;
+                        double sStart = v.startFrame + static_cast<double>(v.syncCurSlice) * v.syncSliceLenSrc;
+                        v.playPos = sStart;
+                        v.syncSliceEndFrame = std::min(v.endFrame, sStart + v.syncSliceLenSrc);
+                        v.syncSliceSilent = false;
+                        // Only crossfade with previous slice if previous slice was still audibly running
+                        v.syncXfade = prevWasSilent ? 1.0f : 0.0f;
                     }
-                    if (v.playPos >= v.endFrame) {
-                        v.playPos = v.endFrame - 1.0;
+                    if (v.playPos >= v.syncSliceEndFrame) {
+                        // Cleanly finished this beat slice BEFORE next beat (e.g. 150 BPM -> 80 BPM):
+                        // Stay silent until exact next beat arrives -> ZERO stutter, ZERO double hits!
+                        v.syncSliceSilent = true;
+                        sliceEndFade = 0.0f;
+                    } else {
+                        double remSlice = v.syncSliceEndFrame - v.playPos;
+                        if (v.syncSliceFadeFrames > 1.0 && remSlice < v.syncSliceFadeFrames) {
+                            sliceEndFade = std::clamp(static_cast<float>(remSlice / v.syncSliceFadeFrames), 0.0f, 1.0f);
+                        }
+                        double fromSliceStart = v.playPos - (v.startFrame + static_cast<double>(v.syncCurSlice) * v.syncSliceLenSrc);
+                        double deClick = std::min(88.0, v.syncSliceLenSrc * 0.08);
+                        if (deClick > 1.0 && fromSliceStart >= 0.0 && fromSliceStart < deClick && v.syncXfade >= 0.99f) {
+                            sliceEndFade *= static_cast<float>(fromSliceStart / deClick);
+                        }
                     }
-                } else if (v.loopMode == LoopMode::Free) {
+                } else if (v.loopMode == LoopMode::BpmPitch || v.loopMode == LoopMode::Free) {
                     if (v.playPos >= v.endFrame) {
                         v.syncPrevPlayPos = v.endFrame - 1.0;
                         v.playPos = v.startFrame + std::fmod(v.playPos - v.startFrame, regionLen);
@@ -1260,18 +1316,23 @@ public:
                     }
                 }
 
+                // True DirectWave / Kontakt Envelope: Attack -> Decay (if < FULL) + Release (on Note-Off if < FULL)
                 if (!v.releasing) {
-                    if (v.envVal < 1.0f) v.envVal = std::min(1.0f, v.envVal + v.attackInc);
-                    if (v.loopMode == LoopMode::Off && v.elapsedHostSamples >= v.releaseStartFrame) {
-                        v.releasing = true;
+                    if (!v.decaying) {
+                        if (v.envVal < 1.0f) v.envVal = std::min(1.0f, v.envVal + v.attackInc);
+                        if (v.loopMode == LoopMode::Off && v.elapsedHostSamples >= v.decayStartFrame) {
+                            v.decaying = true;
+                        }
+                    } else {
+                        v.envVal *= v.decayMul;
+                        if (v.envVal <= 0.0005f) { v.active = false; break; }
                     }
-                }
-                if (v.releasing) {
+                } else {
                     v.envVal *= v.releaseMul;
                     if (v.envVal <= 0.0005f) { v.active = false; break; }
                 }
 
-                float waveEnv = 1.0f;
+                float waveEnv = sliceEndFade;
                 if (v.loopMode == LoopMode::Off) {
                     double relPos = v.playPos - v.startFrame;
                     if (v.fadeInFrames > 1.0 && relPos < v.fadeInFrames) {
@@ -1283,6 +1344,11 @@ public:
                         float tOut = static_cast<float>(std::max(0.0, rem) / v.fadeOutFrames);
                         waveEnv *= tOut * tOut;
                     }
+                }
+
+                if (v.syncSliceSilent) {
+                    v.elapsedHostSamples += 1.0;
+                    continue;
                 }
 
                 float totalGain = v.envVal * waveEnv * v.chokeFade * v.baseGain;
@@ -1308,7 +1374,7 @@ public:
                         sL = oL * (1.0f - a) + sL * a;
                         sR = oR * (1.0f - a) + sR * a;
                     }
-                    v.syncPrevPlayPos += v.pitchRatio;
+                    v.syncPrevPlayPos += stepPitchRatio;
                     v.syncXfade = std::min(1.0f, v.syncXfade + v.syncXfadeInc);
                 }
 
@@ -1403,10 +1469,10 @@ public:
                 }
 
                 if (v.pitchSnapCents > 0.05f) {
-                    v.playPos += v.pitchRatio * (1.0 + static_cast<double>(v.pitchSnapCents) * 0.00057762);
+                    v.playPos += stepPitchRatio * (1.0 + static_cast<double>(v.pitchSnapCents) * 0.00057762);
                     v.pitchSnapCents *= v.pitchSnapDecay;
                 } else {
-                    v.playPos += v.pitchRatio;
+                    v.playPos += stepPitchRatio;
                 }
                 v.elapsedHostSamples += 1.0;
             }
@@ -1787,13 +1853,21 @@ private:
         auto& s = slots_[slotIdx];
         if (!s.hasAnySample()) return;
 
-        // Per-key VOICE CANCEL: fade out existing voices on THIS slot in 5 ms
+        // Cross-Key CHOKE GROUP (1..4) + Per-Key VOICE CANCEL (5ms click-free fade)
+        float chokeDec = 1.0f / std::max(1.0f, sr_ * 0.005f);
+        if (s.chokeGroup > 0) {
+            for (auto& v : voices_) {
+                if (v.active && v.chokeGroup == s.chokeGroup) {
+                    v.choking = true;
+                    v.chokeDec = chokeDec;
+                }
+            }
+        }
         if (s.perf.voiceCancel || s.loopMode != LoopMode::Off) {
-            float dec = 1.0f / std::max(1.0f, sr_ * 0.005f);
             for (auto& v : voices_) {
                 if (v.active && v.slotIndex == slotIdx) {
                     v.choking = true;
-                    v.chokeDec = dec;
+                    v.chokeDec = chokeDec;
                 }
             }
         }
@@ -1856,9 +1930,11 @@ private:
 
         Voice& v = *target;
         v.active = true;
+        v.decaying = false;
         v.releasing = false;
         v.choking = false;
         v.slotIndex = slotIdx;
+        v.chokeGroup = s.chokeGroup;
         v.velLayerIndex = actualVl;
         v.rrIndex = chosenRR;
         v.midiNote = midiNote;
@@ -1952,7 +2028,8 @@ private:
             centsOffset -= (1.0 - (vel / 0.52)) * 22.0 * velStrength;
         }
         double totalSemi = static_cast<double>(s.pitchSemitones) + centsOffset / 100.0;
-        v.pitchRatio = (std::fabs(totalSemi) < 1e-4) ? sampleRateRatio : (sampleRateRatio * std::pow(2.0, totalSemi / 12.0));
+        v.userPitchMul = (std::fabs(totalSemi) < 1e-4) ? 1.0 : std::pow(2.0, totalSemi / 12.0);
+        v.pitchRatio = sampleRateRatio * v.userPitchMul;
 
         // Layer 2 of Pro Fake Vel: Hard-Hit Acoustic Drumhead Pitch-Snap (decays over ~20ms)
         if (velStrength > 0.05f && vel > 0.72f && s.loopMode == LoopMode::Off) {
@@ -1968,20 +2045,29 @@ private:
             ? (static_cast<double>(rrStartMs) * 0.001 * prim->sampleRate) : 0.0;
         v.playPos = std::min(v.endFrame - 4.0, v.startFrame + rrStartOffset);
 
-        // Initialize BPM-Sync Loop state
+        // Initialize Glitch-Free BPM-Sync Loop state
         v.syncXfade = 1.0f;
         v.syncXfadeInc = 1.0f / std::max(16.0f, sr_ * 0.005f);
         v.syncPrevPlayPos = v.playPos;
-        if (s.loopMode == LoopMode::BpmSync) {
+        v.syncSliceSilent = false;
+        v.syncSliceEndFrame = v.endFrame;
+        v.syncSliceFadeFrames = 0.0;
+        if (s.loopMode == LoopMode::BpmBeat) {
             float bars = syncBarIndexToBars(s.syncBarIdx);
             float mult = (s.syncRateIdx == 0) ? 0.5f : ((s.syncRateIdx == 2) ? 2.0f : 1.0f);
             v.syncNumSlices = std::clamp(static_cast<int>(std::round(bars * 8.0f)), 4, 64);
             v.syncCurSlice = 0;
             v.syncSliceLenSrc = regLen / static_cast<double>(v.syncNumSlices);
+            v.syncSliceEndFrame = std::min(v.endFrame, v.startFrame + v.syncSliceLenSrc);
+            // Smooth 15ms tail fade inside each beat slice so slow tempos NEVER stutter or click!
+            v.syncSliceFadeFrames = std::min(v.syncSliceLenSrc * 0.25, static_cast<double>(prim->sampleRate) * 0.015);
             double curBpm = std::max(30.0, hostBpm_.load(std::memory_order_relaxed));
             double targetLoopSec = (bars * 4.0 * 60.0) / std::max(30.0, curBpm * mult);
             v.syncSliceLenHost = std::max(32.0, (targetLoopSec * static_cast<double>(sr_)) / static_cast<double>(v.syncNumSlices));
             v.syncSliceClock = 0.0;
+            v.playPos = v.startFrame;
+        } else if (s.loopMode == LoopMode::BpmPitch) {
+            v.unitPitch = false;
             v.playPos = v.startFrame;
         }
 
@@ -2009,26 +2095,25 @@ private:
         double attSamples = sr_ * totalAttackMs * 0.001;
         v.attackInc = (attSamples <= 1.0) ? 1.0f : static_cast<float>(1.0 / attSamples);
 
-        // Layer 1 of Pro Fake Vel: Velocity-to-Decay (soft hits naturally decay tighter!)
-        float effectiveReleaseMs = s.releaseMs;
+        // Separate DECAY (while held / one-shot tail) vs RELEASE (DirectWave/Kontakt Note-Off fade!)
+        float effectiveDecayMs = s.decayMs;
         if (velStrength > 0.05f && vel < 0.68f && s.loopMode == LoopMode::Off) {
             float uVel = std::clamp(vel / 0.68f, 0.0f, 1.0f);
-            float softCapMs = 110.0f + std::pow(uVel, 1.6f) * 1450.0f; // 110ms (very soft) .. 1560ms (medium)
-            if (effectiveReleaseMs >= 3500.0f) {
-                effectiveReleaseMs = softCapMs;
-            } else {
-                effectiveReleaseMs = std::min(effectiveReleaseMs, softCapMs);
-            }
+            float softCapMs = 110.0f + std::pow(uVel, 1.6f) * 1450.0f;
+            if (effectiveDecayMs >= 3500.0f) effectiveDecayMs = softCapMs;
+            else effectiveDecayMs = std::min(effectiveDecayMs, softCapMs);
         }
 
-        if (effectiveReleaseMs >= 3500.0f || s.loopMode != LoopMode::Off) {
-            v.releaseStartFrame = 1e12;
-            v.releaseMul = 0.9999f;
+        if (effectiveDecayMs >= 3500.0f || s.loopMode != LoopMode::Off) {
+            v.decayStartFrame = 1e12;
+            v.decayMul = 0.9999f;
         } else {
-            double relSamples = std::max(32.0, static_cast<double>(sr_) * std::max(15.0f, effectiveReleaseMs) * 0.001);
-            v.releaseMul = fastExp(-6.907755f / static_cast<float>(relSamples));
-            v.releaseStartFrame = attSamples;
+            double decSamples = std::max(32.0, static_cast<double>(sr_) * std::max(15.0f, effectiveDecayMs) * 0.001);
+            v.decayMul = fastExp(-6.907755f / static_cast<float>(decSamples));
+            v.decayStartFrame = attSamples;
         }
+        v.noteOffReleaseMs = s.releaseMs;
+        v.releaseMul = 0.999f;
         v.envVal = (attSamples <= 1.0) ? 1.0f : 0.0f;
 
         // Layer 5 of Pro Fake Vel: Deep Soft LPF + Low-Mid Thinning + Hard Stick Crack & Sizzle

@@ -112,9 +112,10 @@ enum class VelocityCurve : uint8_t {
 };
 
 enum class LoopMode : uint8_t {
-    Off     = 0,
-    BpmSync = 1,
-    Free    = 2
+    Off      = 0,
+    BpmBeat  = 1,
+    BpmPitch = 2,
+    Free     = 3
 };
 
 enum class PerfMode : uint8_t {
@@ -175,12 +176,8 @@ inline float gainDbToLinear(float db) {
     return scale * poly;
 }
 
-// Responsive Logarithmic Percussion Decay mapping:
-// 0.0 -> 15 ms (ultra tight)
-// 0.5 -> 210 ms (tight snare/tom)
-// 0.98 -> 2850 ms (long tail)
-// >= 0.99 -> 4000 ms (FULL - plays entire sample naturally without forced decay)
-inline float releaseNormToMs(float norm01) {
+// Responsive Logarithmic Percussion Decay mapping (15 ms .. 3000 ms, >= 0.99 = FULL)
+inline float decayNormToMs(float norm01) {
     float n = (norm01 < 0.0f) ? 0.0f : ((norm01 > 1.0f) ? 1.0f : norm01);
     if (n <= 0.001f) return 15.0f;
     if (n >= 0.99f)  return 4000.0f;
@@ -188,10 +185,27 @@ inline float releaseNormToMs(float norm01) {
     return 15.0f * std::pow(200.0f, u); // 15 ms .. 3000 ms
 }
 
-inline float releaseMsToNorm(float ms) {
+inline float decayMsToNorm(float ms) {
     if (ms <= 15.0f) return 0.0f;
     if (ms >= 3500.0f) return 1.0f;
     float u = std::log(std::fmin(3000.0f, ms) / 15.0f) / std::log(200.0f);
+    float n = u * 0.99f;
+    return (n < 0.0f) ? 0.0f : ((n > 0.989f) ? 0.989f : n);
+}
+
+// DirectWave / Kontakt style Note-Off Release mapping (5 ms .. 3000 ms, >= 0.99 = FULL / One-Shot)
+inline float releaseNormToMs(float norm01) {
+    float n = (norm01 < 0.0f) ? 0.0f : ((norm01 > 1.0f) ? 1.0f : norm01);
+    if (n <= 0.001f) return 5.0f;
+    if (n >= 0.99f)  return 4000.0f;
+    float u = n / 0.99f;
+    return 5.0f * std::pow(600.0f, u); // 5 ms .. 3000 ms
+}
+
+inline float releaseMsToNorm(float ms) {
+    if (ms <= 5.0f) return 0.0f;
+    if (ms >= 3500.0f) return 1.0f;
+    float u = std::log(std::fmin(3000.0f, ms) / 5.0f) / std::log(600.0f);
     float n = u * 0.99f;
     return (n < 0.0f) ? 0.0f : ((n > 0.989f) ? 0.989f : n);
 }
