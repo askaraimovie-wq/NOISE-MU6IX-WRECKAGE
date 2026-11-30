@@ -5,6 +5,7 @@
 #include "pluginterfaces/base/ibstream.h"
 #include "pluginterfaces/vst/ivstevents.h"
 #include "pluginterfaces/vst/ivstparameterchanges.h"
+#include "pluginterfaces/vst/ivstprocesscontext.h"
 #include "pluginterfaces/vst/ivstmessage.h"
 #include "pluginterfaces/base/ustring.h"
 #include <algorithm>
@@ -130,6 +131,10 @@ void WreckageProcessor::applyNormalizedParam(ParamID id, ParamValue val) {
             p.velCurve = (f < 0.33f) ? VelocityCurve::Soft : ((f < 0.67f) ? VelocityCurve::Linear : VelocityCurve::Hard);
             break;
         case kParamGlobalFakeMic: p.globalFakeMic = (f >= 0.5f); break;
+        case kParamStageOn:       p.stageOn       = (f >= 0.5f); break;
+        case kParamLockFx:        p.lockFx        = (f >= 0.5f); break;
+        case kParamGlobalRR:      p.globalRR      = (f >= 0.5f); break;
+        case kParamGlobalVelRand: p.globalVelRand = (f >= 0.5f); break;
 
         case kParamPunishOn:     fx.punishOn = (f >= 0.5f); break;
         case kParamPunishAmount: fx.punishAmount = f; break;
@@ -139,12 +144,20 @@ void WreckageProcessor::applyNormalizedParam(ParamID id, ParamValue val) {
 
         case kParamThemeIndex: p.themeIndex = std::clamp(static_cast<int>(std::round(f * 9.0f)), 0, 9); break;
         case kParamUiZoom:     p.zoomIndex  = std::clamp(static_cast<int>(std::round(f * 2.0f)), 0, 2); break;
+
+        case kParamMidiModWheel:   p.midiModWheel   = f; break;
+        case kParamMidiExpression: p.midiExpression = f; break;
         default: break;
     }
 }
 
 tresult PLUGIN_API WreckageProcessor::process(ProcessData& data) {
     auto t0 = std::chrono::steady_clock::now();
+
+    // Read live DAW Host BPM for Tempo-Synced Loops & Performance Modes
+    if (data.processContext && (data.processContext->state & ProcessContext::kTempoValid)) {
+        engine_.setHostTempo(data.processContext->tempo);
+    }
 
     if (data.inputParameterChanges) {
         int32 numParams = data.inputParameterChanges->getParameterCount();
@@ -248,7 +261,7 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer s(state, kLittleEndian);
     int32 ver = 0;
-    if (!s.readInt32(ver) || (ver < 6 || ver > 9)) return kResultFalse;
+    if (!s.readInt32(ver) || (ver < 6 || ver > 10)) return kResultFalse;
 
     auto& p = engine_.params();
     auto& fx = p.fx;
@@ -256,7 +269,7 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
         s.readFloat(p.busGain[i]);
         int8 byp = 0; s.readInt8(byp); p.busBypass[i] = (byp != 0);
     }
-    int8 gm = 1;
+    int8 gm = 0;
     s.readInt8(gm); p.globalFakeMic = (gm != 0);
 
     int8 b = 0; int32 iv = 0;
@@ -272,6 +285,19 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
     s.readInt8(b); fx.punishOn = (b != 0); s.readFloat(fx.punishAmount); s.readInt32(iv); fx.punishMode = static_cast<PunishMode>(iv);
     s.readInt32(p.themeIndex);
     s.readInt32(p.zoomIndex);
+
+    if (ver >= 10) {
+        s.readInt8(b); p.stageOn       = (b != 0);
+        s.readInt8(b); p.lockFx        = (b != 0);
+        s.readInt8(b); p.globalRR      = (b != 0);
+        s.readInt8(b); p.globalVelRand = (b != 0);
+    } else {
+        p.stageOn = true;
+        p.lockFx = false;
+        p.globalRR = true;
+        p.globalVelRand = false;
+    }
+
     if (ver >= 7) {
         engine_.resetKit();
         lastNm6PathUtf8_.clear();
@@ -306,10 +332,42 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
                 s.readFloat(sl.releaseMs);
                 s.readInt8(fr); sl.fakeRR = (fr != 0);
                 s.readInt8(fv); sl.fakeVel = (fv != 0);
-                s.readInt8(os); sl.oneShot = (os != 0);
-                s.readInt32(cg); sl.chokeGroup = cg;
-                s.readInt8(rv); sl.reverse = (rv != 0);
-                s.readInt8(pg); sl.purged = (pg != 0);
+                if (ver < 10) {
+                    s.readInt8(os);
+                    s.readInt32(cg);
+                    s.readInt8(rv); sl.reverse = (rv != 0);
+                    s.readInt8(pg);
+                } else {
+                    s.readInt8(rv); sl.reverse = (rv != 0);
+                    int8 mu = 0, so = 0, vx = 0;
+                    int32 lm = 0, sb = 1, sr = 1, vs0 = 36, vs1 = 72, vs2 = 104;
+                    s.readInt8(mu); sl.muted = (mu != 0);
+                    s.readInt8(so); sl.soloed = (so != 0);
+                    s.readInt32(lm); sl.loopMode = static_cast<LoopMode>(std::clamp<int>(lm, 0, 2));
+                    s.readInt32(sb); sl.syncBarIdx = std::clamp<int>(sb, 0, 4);
+                    s.readInt32(sr); sl.syncRateIdx = std::clamp<int>(sr, 0, 2);
+                    s.readInt32(vs0); s.readInt32(vs1); s.readInt32(vs2);
+                    sl.velSplits = { vs0, vs1, vs2 };
+                    WreckageEngine::clampVelSplits(sl.velSplits);
+                    s.readInt8(vx); sl.velXfade = (vx != 0);
+
+                    auto& pf = sl.perf;
+                    int8 umv = 1, vc = 0, po = 0, prl = 0, prp = 0;
+                    int32 ccn = 1, pm = 2, pl = 2, prs = 0, pra = 1;
+                    s.readFloat(pf.velCurveMin); s.readFloat(pf.velCurveMax); s.readFloat(pf.velCurveBend);
+                    s.readInt8(umv); pf.useMidiVel = (umv != 0);
+                    s.readInt32(ccn); pf.ccNumber = (ccn == 11) ? 11 : 1;
+                    s.readInt8(vc); pf.voiceCancel = (vc != 0);
+                    s.readInt8(po); pf.perfOn = (po != 0);
+                    s.readInt32(pm); pf.perfMode = static_cast<PerfMode>(std::clamp<int>(pm, 0, 4));
+                    s.readInt32(pl); pf.perfLengthIdx = std::clamp<int>(pl, 0, 5);
+                    s.readFloat(pf.perfRate); s.readFloat(pf.perfAmt);
+                    s.readInt32(prs); pf.perfRollSource = std::clamp<int>(prs, 0, 2);
+                    s.readInt8(prl); pf.perfRepeatLoop = (prl != 0);
+                    s.readInt32(pra); pf.perfRepeatAccent = std::clamp<int>(pra, 0, 4);
+                    s.readInt8(prp); pf.perfRepeatRamp = (prp != 0);
+                    s.readFloat(pf.randTime); s.readFloat(pf.randVel);
+                }
                 s.readFloat(sl.stageX);
                 s.readFloat(sl.stageY);
             }
@@ -319,9 +377,10 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
             if (s.readInt32(wavCount) && wavCount > 0 && wavCount < 8192) {
                 for (int w = 0; w < wavCount; ++w) {
                     int32 sIdx = 0, vl = 0, rr = 0, mic = 0, pLen = 0;
-                    float st = 0.0f, en = 1.0f, fi = 0.0f, fo = 0.0f;
+                    float st = 0.0f, en = 1.0f, fi = 0.0f, fo = 0.0f, ng = 1.0f;
                     s.readInt32(sIdx); s.readInt32(vl); s.readInt32(rr); s.readInt32(mic);
                     s.readFloat(st); s.readFloat(en); s.readFloat(fi); s.readFloat(fo);
+                    if (ver >= 10) s.readFloat(ng);
                     s.readInt32(pLen);
                     std::string pU8;
                     if (pLen > 0 && pLen < 4096) {
@@ -338,7 +397,7 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
                             std::error_code ec;
                             auto wp = pathFromUtf8(pU8);
                             if (std::filesystem::exists(wp, ec)) {
-                                engine_.reloadWavIntoExactLocation(sIdx, vl, rr, mic, wp, pU8, st, en, fi, fo);
+                                engine_.reloadWavIntoExactLocation(sIdx, vl, rr, mic, wp, pU8, st, en, fi, fo, ng);
                             }
                         }
                     }
@@ -361,7 +420,7 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
 tresult PLUGIN_API WreckageProcessor::getState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer s(state, kLittleEndian);
-    s.writeInt32(9);
+    s.writeInt32(10);
 
     const auto& p = engine_.params();
     const auto& fx = p.fx;
@@ -384,6 +443,12 @@ tresult PLUGIN_API WreckageProcessor::getState(IBStream* state) {
     s.writeInt32(p.themeIndex);
     s.writeInt32(p.zoomIndex);
 
+    // Ver 10 globals
+    s.writeInt8(p.stageOn ? 1 : 0);
+    s.writeInt8(p.lockFx ? 1 : 0);
+    s.writeInt8(p.globalRR ? 1 : 0);
+    s.writeInt8(p.globalVelRand ? 1 : 0);
+
     int32 pathLen = static_cast<int32>(lastNm6PathUtf8_.size());
     s.writeInt32(pathLen);
     if (pathLen > 0) s.writeRaw(lastNm6PathUtf8_.data(), pathLen);
@@ -391,6 +456,7 @@ tresult PLUGIN_API WreckageProcessor::getState(IBStream* state) {
     s.writeInt32(kTotalSlots);
     for (int i = 0; i < kTotalSlots; ++i) {
         const auto& sl = engine_.slot(i);
+        const auto& pf = sl.perf;
         int32 nameLen = static_cast<int32>(sl.name.size());
         s.writeInt32(nameLen);
         if (nameLen > 0) s.writeRaw(sl.name.data(), nameLen);
@@ -405,16 +471,34 @@ tresult PLUGIN_API WreckageProcessor::getState(IBStream* state) {
         s.writeFloat(sl.releaseMs);
         s.writeInt8(sl.fakeRR ? 1 : 0);
         s.writeInt8(sl.fakeVel ? 1 : 0);
-        s.writeInt8(sl.oneShot ? 1 : 0);
-        s.writeInt32(sl.chokeGroup);
         s.writeInt8(sl.reverse ? 1 : 0);
-        s.writeInt8(sl.purged ? 1 : 0);
+        s.writeInt8(sl.muted ? 1 : 0);
+        s.writeInt8(sl.soloed ? 1 : 0);
+        s.writeInt32(static_cast<int32>(sl.loopMode));
+        s.writeInt32(sl.syncBarIdx);
+        s.writeInt32(sl.syncRateIdx);
+        s.writeInt32(sl.velSplits[0]); s.writeInt32(sl.velSplits[1]); s.writeInt32(sl.velSplits[2]);
+        s.writeInt8(sl.velXfade ? 1 : 0);
+
+        s.writeFloat(pf.velCurveMin); s.writeFloat(pf.velCurveMax); s.writeFloat(pf.velCurveBend);
+        s.writeInt8(pf.useMidiVel ? 1 : 0);
+        s.writeInt32(pf.ccNumber);
+        s.writeInt8(pf.voiceCancel ? 1 : 0);
+        s.writeInt8(pf.perfOn ? 1 : 0);
+        s.writeInt32(static_cast<int32>(pf.perfMode));
+        s.writeInt32(pf.perfLengthIdx);
+        s.writeFloat(pf.perfRate); s.writeFloat(pf.perfAmt);
+        s.writeInt32(pf.perfRollSource);
+        s.writeInt8(pf.perfRepeatLoop ? 1 : 0);
+        s.writeInt32(pf.perfRepeatAccent);
+        s.writeInt8(pf.perfRepeatRamp ? 1 : 0);
+        s.writeFloat(pf.randTime); s.writeFloat(pf.randVel);
+
         s.writeFloat(sl.stageX);
         s.writeFloat(sl.stageY);
     }
 
-    // Ver 9: Persist direct .wav source paths for FL Studio .flp recall without .nm6
-    struct WavRec { int32 sIdx, vl, rr, mic; float st, en, fi, fo; std::string path; };
+    struct WavRec { int32 sIdx, vl, rr, mic; float st, en, fi, fo, ng; std::string path; };
     std::vector<WavRec> wavRecs;
     for (int i = 0; i < kTotalSlots; ++i) {
         const auto& sl = engine_.slot(i);
@@ -424,7 +508,7 @@ tresult PLUGIN_API WreckageProcessor::getState(IBStream* state) {
                 const auto& it = rrs[static_cast<size_t>(r)];
                 for (int m = 0; m < 4; ++m) {
                     if (it.mics[static_cast<size_t>(m)] && !it.sourcePathsUtf8[static_cast<size_t>(m)].empty()) {
-                        wavRecs.push_back({ i, vl, r, m, it.startNorm, it.endNorm, it.fadeInNorm, it.fadeOutNorm,
+                        wavRecs.push_back({ i, vl, r, m, it.startNorm, it.endNorm, it.fadeInNorm, it.fadeOutNorm, it.normGain,
                                             it.sourcePathsUtf8[static_cast<size_t>(m)] });
                     }
                 }
@@ -434,7 +518,7 @@ tresult PLUGIN_API WreckageProcessor::getState(IBStream* state) {
     s.writeInt32(static_cast<int32>(wavRecs.size()));
     for (const auto& wr : wavRecs) {
         s.writeInt32(wr.sIdx); s.writeInt32(wr.vl); s.writeInt32(wr.rr); s.writeInt32(wr.mic);
-        s.writeFloat(wr.st); s.writeFloat(wr.en); s.writeFloat(wr.fi); s.writeFloat(wr.fo);
+        s.writeFloat(wr.st); s.writeFloat(wr.en); s.writeFloat(wr.fi); s.writeFloat(wr.fo); s.writeFloat(wr.ng);
         int32 pLen = static_cast<int32>(wr.path.size());
         s.writeInt32(pLen);
         if (pLen > 0) s.writeRaw(wr.path.data(), pLen);
@@ -454,21 +538,28 @@ void WreckageProcessor::broadcastSlotSummaryToUi(int slotIdx) {
         attrs->setFloat("y", sl.stageY);
         attrs->setInt("fakeRR", sl.fakeRR ? 1 : 0);
         attrs->setInt("fakeVel", sl.fakeVel ? 1 : 0);
-        attrs->setInt("oneShot", sl.oneShot ? 1 : 0);
-        attrs->setInt("chokeGroup", sl.chokeGroup);
         attrs->setInt("reverse", sl.reverse ? 1 : 0);
-        attrs->setInt("purged", sl.purged ? 1 : 0);
+        attrs->setInt("muted", sl.muted ? 1 : 0);
+        attrs->setInt("soloed", sl.soloed ? 1 : 0);
+        attrs->setInt("loopMode", static_cast<int64>(sl.loopMode));
+        attrs->setInt("syncBarIdx", sl.syncBarIdx);
+        attrs->setInt("syncRateIdx", sl.syncRateIdx);
+        attrs->setInt("velXfade", sl.velXfade ? 1 : 0);
+        int sp[3] = { sl.velSplits[0], sl.velSplits[1], sl.velSplits[2] };
+        attrs->setBinary("velSplits", sp, static_cast<uint32>(sizeof(sp)));
+
         float gainDb = 20.0f * std::log10(std::max(1e-6f, sl.gain));
         attrs->setFloat("gainNorm", static_cast<double>(gainDbToNorm(gainDb)));
         attrs->setFloat("pitchNorm", static_cast<double>(std::clamp(sl.pitchSemitones / 48.0f + 0.5f, 0.0f, 1.0f)));
+        attrs->setFloat("toneLowNorm", static_cast<double>(std::clamp(sl.toneLowDb / 24.0f + 0.5f, 0.0f, 1.0f)));
+        attrs->setFloat("toneHighNorm", static_cast<double>(std::clamp(sl.toneHighDb / 24.0f + 0.5f, 0.0f, 1.0f)));
         attrs->setFloat("attackNorm", static_cast<double>(std::clamp(sl.attackMs / 200.0f, 0.0f, 1.0f)));
         attrs->setFloat("releaseNorm", static_cast<double>(releaseMsToNorm(sl.releaseMs)));
         attrs->setInt("activeVelLayers", sl.activeVelLayerCount());
         int counts[kMaxVelLayers] = {0};
-        for (int vl = 0; vl < kMaxVelLayers; ++vl) {
-            counts[vl] = sl.rrCountInLayer(vl);
-        }
+        for (int vl = 0; vl < kMaxVelLayers; ++vl) counts[vl] = sl.rrCountInLayer(vl);
         attrs->setBinary("rrCounts", counts, static_cast<uint32>(sizeof(counts)));
+        attrs->setBinary("perfCfg", &sl.perf, static_cast<uint32>(sizeof(SlotPerfConfig)));
         attrs->setBinary("nameUtf8", sl.name.data(), static_cast<uint32>(sl.name.size()));
         sendMessage(msg);
         msg->release();
@@ -491,10 +582,12 @@ void WreckageProcessor::broadcastWaveDataToUi(int slotIdx, int velLayerIdx, int 
         attrs->setInt("velLayer", vl);
         attrs->setInt("rr", rrIdx);
         attrs->setInt("focus", focus ? 1 : 0);
+        attrs->setInt("sampleRate", static_cast<int64>(prim->sampleRate));
         attrs->setFloat("start", it.startNorm);
         attrs->setFloat("end", it.endNorm);
         attrs->setFloat("fadeIn", it.fadeInNorm);
         attrs->setFloat("fadeOut", it.fadeOutNorm);
+        attrs->setFloat("normGain", it.normGain);
         attrs->setBinary("peaks", prim->peaks.data(), static_cast<uint32>(prim->peaks.size() * sizeof(float)));
         sendMessage(msg);
         msg->release();
@@ -510,6 +603,8 @@ void WreckageProcessor::broadcastTelemetryToUi() {
         attrs->setFloat("cpuPct", static_cast<double>(cpuLoadPct_));
         attrs->setFloat("grDb", static_cast<double>(engine_.currentGrDb()));
         attrs->setFloat("outLvl", static_cast<double>(engine_.currentOutLevel()));
+        attrs->setFloat("hostBpm", engine_.hostTempo());
+        attrs->setInt("lastVel127", engine_.lastMidiVelocity127());
 
         float ph = -1.0f;
         int actVl = -1, actRr = -1;
@@ -569,6 +664,9 @@ void WreckageProcessor::broadcastParamsSyncToUi() {
         a->setBinary("busGain", bg, sizeof(bg));
         a->setBinary("busBypass", bb, sizeof(bb));
         a->setInt("globalFakeMic", p.globalFakeMic ? 1 : 0);
+        a->setInt("stageOn", p.stageOn ? 1 : 0);
+        a->setInt("globalRR", p.globalRR ? 1 : 0);
+        a->setInt("globalVelRand", p.globalVelRand ? 1 : 0);
 
         a->setInt("filterOn", fx.filterOn ? 1 : 0); a->setInt("filterType", fx.filterType);
         a->setFloat("filterCutoff", fx.filterCutoffHz); a->setFloat("filterRes", fx.filterRes);
@@ -631,9 +729,7 @@ tresult PLUGIN_API WreckageProcessor::notify(IMessage* message) {
         selectedUiSlot_ = std::clamp(static_cast<int>(sl), 0, kTotalSlots - 1);
         for (int v = 0; v < kMaxVelLayers; ++v) {
             int nRRs = engine_.slot(selectedUiSlot_).rrCountInLayer(v);
-            for (int r = 0; r < nRRs; ++r) {
-                broadcastWaveDataToUi(selectedUiSlot_, v, r);
-            }
+            for (int r = 0; r < nRRs; ++r) broadcastWaveDataToUi(selectedUiSlot_, v, r);
         }
         return kResultOk;
     }
@@ -665,10 +761,74 @@ tresult PLUGIN_API WreckageProcessor::notify(IMessage* message) {
         engine_.deleteWaveItem(sIdx, vIdx, static_cast<int>(rr));
         broadcastSlotSummaryToUi(sIdx);
         int nrRem = engine_.slot(sIdx).rrCountInLayer(vIdx);
-        for (int r = 0; r < nrRem; ++r) {
-            broadcastWaveDataToUi(sIdx, vIdx, r);
-        }
+        for (int r = 0; r < nrRem; ++r) broadcastWaveDataToUi(sIdx, vIdx, r);
         broadcastTelemetryToUi();
+        return kResultOk;
+    }
+    if (strcmp(id, "AutoSortVel") == 0) {
+        int64 sl = 0; attrs->getInt("slot", sl);
+        int sIdx = static_cast<int>(sl);
+        if (engine_.autoSortVelocityLayers(sIdx)) {
+            broadcastSlotSummaryToUi(sIdx);
+            for (int vl = 0; vl < kMaxVelLayers; ++vl) {
+                int nr = engine_.slot(sIdx).rrCountInLayer(vl);
+                for (int r = 0; r < nr; ++r) broadcastWaveDataToUi(sIdx, vl, r);
+            }
+        }
+        return kResultOk;
+    }
+    if (strcmp(id, "AutoTrimWave") == 0) {
+        int64 sl = 0, vl = 0, rr = 0;
+        attrs->getInt("slot", sl); attrs->getInt("velLayer", vl); attrs->getInt("rr", rr);
+        if (engine_.autoTrimWave(static_cast<int>(sl), static_cast<int>(vl), static_cast<int>(rr))) {
+            broadcastWaveDataToUi(static_cast<int>(sl), static_cast<int>(vl), static_cast<int>(rr));
+        }
+        return kResultOk;
+    }
+    if (strcmp(id, "AutoNormWave") == 0) {
+        int64 sl = 0, vl = 0, rr = 0;
+        attrs->getInt("slot", sl); attrs->getInt("velLayer", vl); attrs->getInt("rr", rr);
+        if (engine_.toggleAutoNormalizeWave(static_cast<int>(sl), static_cast<int>(vl), static_cast<int>(rr))) {
+            broadcastWaveDataToUi(static_cast<int>(sl), static_cast<int>(vl), static_cast<int>(rr));
+        }
+        return kResultOk;
+    }
+    if (strcmp(id, "ResetWaveTrim") == 0) {
+        int64 sl = 0, vl = 0, rr = 0;
+        attrs->getInt("slot", sl); attrs->getInt("velLayer", vl); attrs->getInt("rr", rr);
+        if (engine_.resetWaveTrim(static_cast<int>(sl), static_cast<int>(vl), static_cast<int>(rr))) {
+            broadcastWaveDataToUi(static_cast<int>(sl), static_cast<int>(vl), static_cast<int>(rr));
+        }
+        return kResultOk;
+    }
+    if (strcmp(id, "SetVelSplits") == 0) {
+        int64 sl = 0, s0 = 36, s1 = 72, s2 = 104;
+        attrs->getInt("slot", sl); attrs->getInt("s0", s0); attrs->getInt("s1", s1); attrs->getInt("s2", s2);
+        auto& s = engine_.slot(static_cast<int>(sl));
+        s.velSplits = { static_cast<int>(s0), static_cast<int>(s1), static_cast<int>(s2) };
+        WreckageEngine::clampVelSplits(s.velSplits);
+        return kResultOk;
+    }
+    if (strcmp(id, "SetPerfCfg") == 0) {
+        int64 sl = 0; const void* ptr = nullptr; uint32 sz = 0;
+        attrs->getInt("slot", sl);
+        if (attrs->getBinary("perfCfg", ptr, sz) == kResultOk && ptr && sz == sizeof(SlotPerfConfig)) {
+            std::memcpy(&engine_.slot(static_cast<int>(sl)).perf, ptr, sizeof(SlotPerfConfig));
+        }
+        return kResultOk;
+    }
+    if (strcmp(id, "CopySlotPerf") == 0) {
+        int64 sl = 0; attrs->getInt("slot", sl);
+        perfClipboard_ = engine_.slot(static_cast<int>(sl)).perf;
+        hasPerfClipboard_ = true;
+        return kResultOk;
+    }
+    if (strcmp(id, "PasteSlotPerf") == 0) {
+        int64 sl = 0; attrs->getInt("slot", sl);
+        if (hasPerfClipboard_) {
+            engine_.slot(static_cast<int>(sl)).perf = perfClipboard_;
+            broadcastSlotSummaryToUi(static_cast<int>(sl));
+        }
         return kResultOk;
     }
     if (strcmp(id, "ResetStage") == 0) {
@@ -711,23 +871,17 @@ tresult PLUGIN_API WreckageProcessor::notify(IMessage* message) {
             case 1: s.pitchSemitones = (static_cast<float>(fval) - 0.5f) * 48.0f; break;
             case 2: s.attackMs = static_cast<float>(fval) * 200.0f; break;
             case 3: s.releaseMs = releaseNormToMs(static_cast<float>(fval)); break;
-            case 5:
-                s.oneShot = (ival != 0);
-                if (!s.oneShot && s.releaseMs >= 3800.0f) {
-                    s.releaseMs = 120.0f;
-                    broadcastSlotSummaryToUi(static_cast<int>(sl));
-                } else if (s.oneShot && s.releaseMs <= 150.0f) {
-                    s.releaseMs = 4000.0f;
-                    broadcastSlotSummaryToUi(static_cast<int>(sl));
-                }
-                break;
-            case 6: s.chokeGroup = static_cast<int>(ival); break;
             case 7: s.reverse = (ival != 0); break;
-            case 8: s.purged = (ival != 0); break;
             case 10: s.toneLowDb  = (static_cast<float>(fval) - 0.5f) * 24.0f; break;
             case 11: s.toneHighDb = (static_cast<float>(fval) - 0.5f) * 24.0f; break;
             case 12: s.fakeRR = (ival != 0); break;
             case 13: s.fakeVel = (ival != 0); break;
+            case 14: s.muted = (ival != 0); break;
+            case 15: s.soloed = (ival != 0); break;
+            case 16: s.loopMode = static_cast<LoopMode>(std::clamp<int>(static_cast<int>(ival), 0, 2)); break;
+            case 17: s.syncBarIdx = std::clamp<int>(static_cast<int>(ival), 0, 4); break;
+            case 18: s.syncRateIdx = std::clamp<int>(static_cast<int>(ival), 0, 2); break;
+            case 19: s.velXfade = (ival != 0); break;
             default: break;
         }
         return kResultOk;

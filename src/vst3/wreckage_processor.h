@@ -45,6 +45,8 @@ private:
     uint64_t midiHitPulseLo_ = 0;
     uint64_t midiHitPulseHi_ = 0;
     std::string lastNm6PathUtf8_;
+    SlotPerfConfig perfClipboard_;
+    bool hasPerfClipboard_ = false;
 };
 
 } // namespace NoiseMu6ix

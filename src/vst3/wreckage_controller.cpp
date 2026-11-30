@@ -7,10 +7,10 @@
 #include "base/source/fstreamer.h"
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <cstdlib>
 #ifdef _WIN32
 #include <windows.h>
 #endif
@@ -129,17 +129,30 @@ void WreckageController::loadGlobalConfig() {
     }
 }
 
+// Atomic config save (write .tmp then rename so crashes NEVER corrupt Root Folder / Theme / Zoom)
 void WreckageController::saveGlobalConfig() {
     std::error_code ec;
     auto cfgPath = getGlobalConfigPath();
     std::filesystem::create_directories(cfgPath.parent_path(), ec);
-    std::ofstream f(cfgPath, std::ios::binary | std::ios::trunc);
-    if (!f.is_open()) return;
-    int th = std::clamp(static_cast<int>(std::round(getParamNormalized(kParamThemeIndex) * 9.0)), 0, kNumThemes - 1);
-    int z  = std::clamp(static_cast<int>(std::round(getParamNormalized(kParamUiZoom) * 2.0)), 0, 2);
-    f << "rootLibraryDir=" << wideToUtf8(rootLibraryDir_) << "\n";
-    f << "themeIndex=" << th << "\n";
-    f << "zoomIndex=" << z << "\n";
+    auto tmpPath = cfgPath;
+    tmpPath += ".tmp";
+    {
+        std::ofstream f(tmpPath, std::ios::binary | std::ios::trunc);
+        if (!f.is_open()) return;
+        int th = std::clamp(static_cast<int>(std::round(getParamNormalized(kParamThemeIndex) * 9.0)), 0, kNumThemes - 1);
+        int z  = std::clamp(static_cast<int>(std::round(getParamNormalized(kParamUiZoom) * 2.0)), 0, 2);
+        f << "rootLibraryDir=" << wideToUtf8(rootLibraryDir_) << "\n";
+        f << "themeIndex=" << th << "\n";
+        f << "zoomIndex=" << z << "\n";
+        f.flush();
+        if (!f.good()) return;
+    }
+    std::filesystem::rename(tmpPath, cfgPath, ec);
+    if (ec) {
+        std::filesystem::remove(cfgPath, ec);
+        ec.clear();
+        std::filesystem::rename(tmpPath, cfgPath, ec);
+    }
 }
 
 WreckageController::WreckageController() {
@@ -159,7 +172,6 @@ tresult PLUGIN_API WreckageController::initialize(FUnknown* context) {
         parameters.addParameter(title, nullptr, stepCount, defVal, ParameterInfo::kCanAutomate, id);
     };
 
-    // 0.75 = 0.0 dB Unity Gain default for all 4 Mic Buses
     addRange(kParamBusCloseGain,   STR16("Bus Close"),    0.75);
     addRange(kParamBusRoomGain,    STR16("Bus Room"),     0.75);
     addRange(kParamBusHallGain,    STR16("Bus Hall"),     0.75);
@@ -215,8 +227,12 @@ tresult PLUGIN_API WreckageController::initialize(FUnknown* context) {
 
     addRange(kParamLimiterOn,     STR16("Output Limiter"),  1.0, 1);
     addRange(kParamMonoBass,      STR16("Mono Bass"),       1.0, 1);
-    addRange(kParamVelCurve,       STR16("Velocity Curve"),  0.5, 2);
+    addRange(kParamVelCurve,      STR16("Velocity Curve"),  0.5, 2);
     addRange(kParamGlobalFakeMic, STR16("Global Fake Mic"), 0.0, 1);
+    addRange(kParamStageOn,       STR16("3D Stage On"),     1.0, 1);
+    addRange(kParamLockFx,        STR16("Lock Master FX"),  0.0, 1);
+    addRange(kParamGlobalRR,      STR16("Global RR"),       1.0, 1);
+    addRange(kParamGlobalVelRand, STR16("Global Vel Rand"), 0.0, 1);
 
     addRange(kParamPunishOn,     STR16("PUNISH On"),     0.0, 1);
     addRange(kParamPunishAmount, STR16("PUNISH Amount"), 0.00);
@@ -225,17 +241,34 @@ tresult PLUGIN_API WreckageController::initialize(FUnknown* context) {
     addRange(kParamThemeIndex, STR16("UI Theme"), 0.0, 9);
     addRange(kParamUiZoom,     STR16("UI Zoom"),  1.0, 2);
 
+    addRange(kParamMidiModWheel,   STR16("ModWheel CC1"),   0.85);
+    addRange(kParamMidiExpression, STR16("Expression CC11"),1.00);
+
     loadGlobalConfig();
     return kResultOk;
 }
 
 tresult PLUGIN_API WreckageController::terminate() { return EditControllerEx1::terminate(); }
 
+tresult PLUGIN_API WreckageController::getMidiControllerAssignment(
+    int32 busIndex, int16 /*channel*/, CtrlNumber midiControllerNumber, ParamID& id) {
+    if (busIndex != 0) return kResultFalse;
+    if (midiControllerNumber == ControllerNumbers::kCtrlModWheel) {
+        id = kParamMidiModWheel;
+        return kResultTrue;
+    }
+    if (midiControllerNumber == ControllerNumbers::kCtrlExpression) {
+        id = kParamMidiExpression;
+        return kResultTrue;
+    }
+    return kResultFalse;
+}
+
 tresult PLUGIN_API WreckageController::setComponentState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer s(state, kLittleEndian);
     int32 ver = 0;
-    if (!s.readInt32(ver) || (ver < 6 || ver > 9)) return kResultFalse;
+    if (!s.readInt32(ver) || (ver < 6 || ver > 10)) return kResultFalse;
 
     float f = 0.0f; int8 b = 0; int32 iv = 0;
     for (int i = 0; i < 4; ++i) {
@@ -298,6 +331,14 @@ tresult PLUGIN_API WreckageController::setComponentState(IBStream* state) {
     s.readInt32(iv); setParamNormalized(kParamPunishMode, iv * 0.5);
     s.readInt32(iv); setParamNormalized(kParamThemeIndex, iv / 9.0);
     s.readInt32(iv); setParamNormalized(kParamUiZoom, iv * 0.5);
+
+    if (ver >= 10) {
+        s.readInt8(b); setParamNormalized(kParamStageOn, b ? 1.0 : 0.0);
+        s.readInt8(b); setParamNormalized(kParamLockFx, b ? 1.0 : 0.0);
+        s.readInt8(b); setParamNormalized(kParamGlobalRR, b ? 1.0 : 0.0);
+        s.readInt8(b); setParamNormalized(kParamGlobalVelRand, b ? 1.0 : 0.0);
+    }
+
     if (ver >= 7) {
         int32 pathLen = 0;
         if (s.readInt32(pathLen) && pathLen > 0 && pathLen < 4096) {
@@ -332,7 +373,7 @@ tresult PLUGIN_API WreckageController::notify(IMessage* message) {
     if (!mid || !attrs) return EditControllerEx1::notify(message);
 
     if (strcmp(mid, "SlotUpdated") == 0) {
-        int64 sl = 0, col = 0, mn = kBaseMidiNote, fr = 1, fv = 1, avl = 1;
+        int64 sl = 0, col = 0, mn = kBaseMidiNote, fr = 0, fv = 0, avl = 1;
         double sx = 0.0, sy = 0.0;
         attrs->getInt("slot", sl);
         attrs->getInt("color", col); attrs->getInt("midiNote", mn);
@@ -346,44 +387,54 @@ tresult PLUGIN_API WreckageController::notify(IMessage* message) {
         m.stageY = static_cast<float>(sy);
         m.fakeRR = (fr != 0);
         m.fakeVel = (fv != 0);
-        int64 os = 1, cg = 0, rv = 0, pg = 0;
-        double gn = 0.75, pn = 0.50, an = 0.0, rn = 1.0;
-        if (attrs->getInt("oneShot", os) == kResultOk) m.oneShot = (os != 0);
-        if (attrs->getInt("chokeGroup", cg) == kResultOk) m.chokeGroup = static_cast<int>(cg);
+
+        int64 rv = 0, mu = 0, so = 0, lm = 0, sb = 1, sr = 1, vx = 0;
+        double gn = 0.75, pn = 0.50, tl = 0.50, th = 0.50, an = 0.0, rn = 1.0;
         if (attrs->getInt("reverse", rv) == kResultOk) m.reverse = (rv != 0);
-        if (attrs->getInt("purged", pg) == kResultOk) m.purged = (pg != 0);
+        if (attrs->getInt("muted", mu) == kResultOk) m.muted = (mu != 0);
+        if (attrs->getInt("soloed", so) == kResultOk) m.soloed = (so != 0);
+        if (attrs->getInt("loopMode", lm) == kResultOk) m.loopMode = static_cast<LoopMode>(std::clamp<int>(static_cast<int>(lm), 0, 2));
+        if (attrs->getInt("syncBarIdx", sb) == kResultOk) m.syncBarIdx = std::clamp<int>(static_cast<int>(sb), 0, 4);
+        if (attrs->getInt("syncRateIdx", sr) == kResultOk) m.syncRateIdx = std::clamp<int>(static_cast<int>(sr), 0, 2);
+        if (attrs->getInt("velXfade", vx) == kResultOk) m.velXfade = (vx != 0);
         if (attrs->getFloat("gainNorm", gn) == kResultOk) m.gainNorm = static_cast<float>(gn);
         if (attrs->getFloat("pitchNorm", pn) == kResultOk) m.pitch = static_cast<float>(pn);
+        if (attrs->getFloat("toneLowNorm", tl) == kResultOk) m.toneLow = static_cast<float>(tl);
+        if (attrs->getFloat("toneHighNorm", th) == kResultOk) m.toneHigh = static_cast<float>(th);
         if (attrs->getFloat("attackNorm", an) == kResultOk) m.attack = static_cast<float>(an);
         if (attrs->getFloat("releaseNorm", rn) == kResultOk) m.release = static_cast<float>(rn);
         m.activeVelLayers = std::clamp(static_cast<int>(avl), 1, kMaxVelLayers);
         m.hasCustomColor = (col != 0);
         m.keyColor = static_cast<uint32_t>(col);
 
-        const void* cPtr = nullptr; uint32 cSz = 0;
-        if (attrs->getBinary("rrCounts", cPtr, cSz) == kResultOk && cPtr && cSz == sizeof(int) * kMaxVelLayers) {
-            std::memcpy(m.rrCounts.data(), cPtr, cSz);
+        const void* ptr = nullptr; uint32 sz = 0;
+        if (attrs->getBinary("velSplits", ptr, sz) == kResultOk && ptr && sz == sizeof(int) * 3) {
+            std::memcpy(m.velSplits.data(), ptr, sz);
+        }
+        if (attrs->getBinary("perfCfg", ptr, sz) == kResultOk && ptr && sz == sizeof(SlotPerfConfig)) {
+            std::memcpy(&m.perf, ptr, sz);
+        }
+        if (attrs->getBinary("rrCounts", ptr, sz) == kResultOk && ptr && sz == sizeof(int) * kMaxVelLayers) {
+            std::memcpy(m.rrCounts.data(), ptr, sz);
             for (int v = 0; v < kMaxVelLayers; ++v) {
                 int cnt = std::clamp(m.rrCounts[v], 0, kMaxRoundRobins);
                 if (cnt == 0) m.velLayers[v].rrs.clear();
                 else if (static_cast<int>(m.velLayers[v].rrs.size()) != cnt) m.velLayers[v].rrs.resize(static_cast<size_t>(cnt));
             }
         }
-
-        const void* ptr = nullptr; uint32 sz = 0;
         if (attrs->getBinary("nameUtf8", ptr, sz) == kResultOk && ptr && sz > 0)
             m.name.assign(static_cast<const char*>(ptr), sz);
         ++uiDirtySeq_;
         return kResultOk;
     }
     if (strcmp(mid, "WaveUpdated") == 0) {
-        int64 sl = 0, vl = 0, rr = 0;
-        double st = 0.0, en = 1.0, fi = 0.0, fo = 0.0;
-        int64 focus = 0;
+        int64 sl = 0, vl = 0, rr = 0, focus = 0, srVal = 44100;
+        double st = 0.0, en = 1.0, fi = 0.0, fo = 0.0, ng = 1.0;
         attrs->getInt("slot", sl); attrs->getInt("velLayer", vl); attrs->getInt("rr", rr);
-        attrs->getInt("focus", focus);
+        attrs->getInt("focus", focus); attrs->getInt("sampleRate", srVal);
         attrs->getFloat("start", st); attrs->getFloat("end", en);
         attrs->getFloat("fadeIn", fi); attrs->getFloat("fadeOut", fo);
+        attrs->getFloat("normGain", ng);
         auto& m = slotMirror(static_cast<int>(sl));
         int vIdx = std::clamp(static_cast<int>(vl), 0, kMaxVelLayers - 1);
         int rIdx = static_cast<int>(rr);
@@ -391,8 +442,10 @@ tresult PLUGIN_API WreckageController::notify(IMessage* message) {
             auto& rrs = m.velLayers[vIdx].rrs;
             if (static_cast<int>(rrs.size()) <= rIdx) rrs.resize(static_cast<size_t>(rIdx + 1));
             auto& wi = rrs[static_cast<size_t>(rIdx)];
+            wi.sampleRate = static_cast<uint32_t>(std::max<int64>(8000, srVal));
             wi.startNorm = static_cast<float>(st); wi.endNorm = static_cast<float>(en);
             wi.fadeInNorm = static_cast<float>(fi); wi.fadeOutNorm = static_cast<float>(fo);
+            wi.normGain = static_cast<float>(ng);
             const void* ptr = nullptr; uint32 sz = 0;
             if (attrs->getBinary("peaks", ptr, sz) == kResultOk && ptr && sz == sizeof(float) * kWavePeakBins) {
                 std::memcpy(wi.peaks.data(), ptr, sz);
@@ -408,30 +461,30 @@ tresult PLUGIN_API WreckageController::notify(IMessage* message) {
         return kResultOk;
     }
     if (strcmp(mid, "Telemetry") == 0) {
-        int64 v = 0, rb = 0, lo = 0, hi = 0, avl = -1, arr = -1;
-        double cpu = 0.0, gr = 0.0, ol = 0.0, ph = -1.0;
+        int64 v = 0, rb = 0, lo = 0, hi = 0, avl = -1, arr = -1, lv127 = 100;
+        double cpu = 0.0, gr = 0.0, ol = 0.0, ph = -1.0, hbpm = 120.0;
         attrs->getInt("voices", v); attrs->getInt("ramBytes", rb);
         attrs->getFloat("cpuPct", cpu);
         attrs->getFloat("grDb", gr);
         attrs->getFloat("outLvl", ol);
+        attrs->getFloat("hostBpm", hbpm);
+        attrs->getInt("lastVel127", lv127);
         attrs->getFloat("playhead", ph);
         int64 lmn = -1, mseq = 0, lvSl = -1, lvVl = -1, lvRr = -1, lvSq = 0, hpLo = 0, hpHi = 0;
-        attrs->getInt("actVelLayer", avl);
-        attrs->getInt("actRR", arr);
-        attrs->getInt("lastMidiNote", lmn);
-        attrs->getInt("midiNoteSeq", mseq);
-        attrs->getInt("lvSlot", lvSl);
-        attrs->getInt("lvVel", lvVl);
-        attrs->getInt("lvRR", lvRr);
-        attrs->getInt("lvSeq", lvSq);
-        attrs->getInt("hitPulseLo", hpLo);
-        attrs->getInt("hitPulseHi", hpHi);
+        attrs->getInt("actVelLayer", avl); attrs->getInt("actRR", arr);
+        attrs->getInt("lastMidiNote", lmn); attrs->getInt("midiNoteSeq", mseq);
+        attrs->getInt("lvSlot", lvSl); attrs->getInt("lvVel", lvVl);
+        attrs->getInt("lvRR", lvRr); attrs->getInt("lvSeq", lvSq);
+        attrs->getInt("hitPulseLo", hpLo); attrs->getInt("hitPulseHi", hpHi);
         attrs->getInt("notesLo", lo); attrs->getInt("notesHi", hi);
+
         liveVoices_ = static_cast<int>(v);
         liveRamBytes_ = static_cast<uint64_t>(rb);
         liveCpuPct_ = static_cast<float>(cpu);
         liveGrDb_ = static_cast<float>(gr);
         liveOutLevel_ = static_cast<float>(ol);
+        liveHostBpm_ = hbpm;
+        liveLastVel127_ = std::clamp(static_cast<int>(lv127), 1, 127);
         livePlayheadNorm_ = static_cast<float>(ph);
         liveActiveVelLayer_ = static_cast<int>(avl);
         liveActiveRR_ = static_cast<int>(arr);
@@ -490,6 +543,10 @@ tresult PLUGIN_API WreckageController::notify(IMessage* message) {
             if (attrs->getInt(k, iv) == kResultOk) setParamNormalized(id, std::clamp(static_cast<double>(iv) * scale, 0.0, 1.0));
         };
         getI("globalFakeMic", kParamGlobalFakeMic);
+        getI("stageOn", kParamStageOn);
+        getI("globalRR", kParamGlobalRR);
+        getI("globalVelRand", kParamGlobalVelRand);
+
         getI("filterOn", kParamFilterOn); getI("filterType", kParamFilterType, 1.0 / 7.0);
         if (attrs->getFloat("filterCutoff", dv) == kResultOk)
             setParamNormalized(kParamFilterCutoff, std::clamp(std::log(std::max(20.0, dv) / 20.0) / std::log(1000.0), 0.0, 1.0));
@@ -610,6 +667,84 @@ void WreckageController::uiDeleteWaveItem(int slotIdx, int velLayerIdx, int rrId
     }
 }
 
+void WreckageController::uiAutoSortVel(int slotIdx) {
+    if (auto* msg = allocateMessage()) {
+        msg->setMessageID("AutoSortVel");
+        msg->getAttributes()->setInt("slot", slotIdx);
+        sendMessage(msg); msg->release();
+    }
+}
+
+void WreckageController::uiAutoTrimWave(int slotIdx, int velLayerIdx, int rrIdx) {
+    if (auto* msg = allocateMessage()) {
+        msg->setMessageID("AutoTrimWave");
+        msg->getAttributes()->setInt("slot", slotIdx);
+        msg->getAttributes()->setInt("velLayer", velLayerIdx);
+        msg->getAttributes()->setInt("rr", rrIdx);
+        sendMessage(msg); msg->release();
+    }
+}
+
+void WreckageController::uiAutoNormWave(int slotIdx, int velLayerIdx, int rrIdx) {
+    if (auto* msg = allocateMessage()) {
+        msg->setMessageID("AutoNormWave");
+        msg->getAttributes()->setInt("slot", slotIdx);
+        msg->getAttributes()->setInt("velLayer", velLayerIdx);
+        msg->getAttributes()->setInt("rr", rrIdx);
+        sendMessage(msg); msg->release();
+    }
+}
+
+void WreckageController::uiResetWaveTrim(int slotIdx, int velLayerIdx, int rrIdx) {
+    if (auto* msg = allocateMessage()) {
+        msg->setMessageID("ResetWaveTrim");
+        msg->getAttributes()->setInt("slot", slotIdx);
+        msg->getAttributes()->setInt("velLayer", velLayerIdx);
+        msg->getAttributes()->setInt("rr", rrIdx);
+        sendMessage(msg); msg->release();
+    }
+}
+
+void WreckageController::uiSetVelSplits(int slotIdx, int s0, int s1, int s2) {
+    auto& m = slotMirror(slotIdx);
+    m.velSplits = { s0, s1, s2 };
+    WreckageEngine::clampVelSplits(m.velSplits);
+    if (auto* msg = allocateMessage()) {
+        msg->setMessageID("SetVelSplits");
+        msg->getAttributes()->setInt("slot", slotIdx);
+        msg->getAttributes()->setInt("s0", m.velSplits[0]);
+        msg->getAttributes()->setInt("s1", m.velSplits[1]);
+        msg->getAttributes()->setInt("s2", m.velSplits[2]);
+        sendMessage(msg); msg->release();
+    }
+}
+
+void WreckageController::uiSetPerfCfg(int slotIdx) {
+    const auto& pf = slotMirror(slotIdx).perf;
+    if (auto* msg = allocateMessage()) {
+        msg->setMessageID("SetPerfCfg");
+        msg->getAttributes()->setInt("slot", slotIdx);
+        msg->getAttributes()->setBinary("perfCfg", &pf, static_cast<uint32>(sizeof(SlotPerfConfig)));
+        sendMessage(msg); msg->release();
+    }
+}
+
+void WreckageController::uiCopySlotPerf(int slotIdx) {
+    if (auto* msg = allocateMessage()) {
+        msg->setMessageID("CopySlotPerf");
+        msg->getAttributes()->setInt("slot", slotIdx);
+        sendMessage(msg); msg->release();
+    }
+}
+
+void WreckageController::uiPasteSlotPerf(int slotIdx) {
+    if (auto* msg = allocateMessage()) {
+        msg->setMessageID("PasteSlotPerf");
+        msg->getAttributes()->setInt("slot", slotIdx);
+        sendMessage(msg); msg->release();
+    }
+}
+
 void WreckageController::uiResetStage() {
     if (auto* msg = allocateMessage()) { msg->setMessageID("ResetStage"); sendMessage(msg); msg->release(); }
 }
@@ -656,12 +791,17 @@ void WreckageController::uiSetSlotProp(int slotIdx, int prop, int ival, double f
     else if (prop == 1) m.pitch = static_cast<float>(fval);
     else if (prop == 2) m.attack = static_cast<float>(fval);
     else if (prop == 3) m.release = static_cast<float>(fval);
-    else if (prop == 5) m.oneShot = (ival != 0);
-    else if (prop == 6) m.chokeGroup = ival;
     else if (prop == 7) m.reverse = (ival != 0);
-    else if (prop == 8) m.purged = (ival != 0);
+    else if (prop == 10) m.toneLow = static_cast<float>(fval);
+    else if (prop == 11) m.toneHigh = static_cast<float>(fval);
     else if (prop == 12) m.fakeRR = (ival != 0);
     else if (prop == 13) m.fakeVel = (ival != 0);
+    else if (prop == 14) m.muted = (ival != 0);
+    else if (prop == 15) m.soloed = (ival != 0);
+    else if (prop == 16) m.loopMode = static_cast<LoopMode>(std::clamp(ival, 0, 2));
+    else if (prop == 17) m.syncBarIdx = std::clamp(ival, 0, 4);
+    else if (prop == 18) m.syncRateIdx = std::clamp(ival, 0, 2);
+    else if (prop == 19) m.velXfade = (ival != 0);
 
     if (auto* msg = allocateMessage()) {
         msg->setMessageID("SetSlotProp");

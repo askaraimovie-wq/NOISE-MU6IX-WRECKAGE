@@ -1,7 +1,7 @@
 #pragma once
 #include "public.sdk/source/vst/vsteditcontroller.h"
-#include "../core/wreckage_params.h"
-#include "../core/wreckage_themes.h"
+#include "pluginterfaces/vst/ivstmidicontrollers.h"
+#include "../core/wreckage_engine.h"
 #include <algorithm>
 #include <array>
 #include <cstdint>
@@ -12,10 +12,12 @@ namespace NoiseMu6ix {
 
 struct UiWaveItem {
     std::array<float, kWavePeakBins> peaks{};
+    uint32_t sampleRate = 44100;
     float startNorm = 0.0f;
     float endNorm   = 1.0f;
     float fadeInNorm = 0.0f;
     float fadeOutNorm = 0.0f;
+    float normGain = 1.0f;
 };
 
 struct UiVelLayerMirror {
@@ -27,18 +29,26 @@ struct UiSlotMirror {
     int midiNote = kBaseMidiNote;
     uint32_t keyColor = 0;
     bool hasCustomColor = false;
-    float gainNorm = 0.75f; // 0.75f = 0.0 dB center
+    float gainNorm = 0.75f; // 0.75f = 0.0 dB
     float pitch = 0.5f;
+    float toneLow = 0.5f;
+    float toneHigh = 0.5f;
     float attack = 0.0f;
     float release = 1.0f;
     float stageX = 0.0f;
     float stageY = 0.0f;
     bool fakeRR = false;
     bool fakeVel = false;
-    bool oneShot = true;
-    int chokeGroup = 0;
     bool reverse = false;
-    bool purged = false;
+    bool muted = false;
+    bool soloed = false;
+    LoopMode loopMode = LoopMode::Off;
+    int syncBarIdx = 1;
+    int syncRateIdx = 1;
+    std::array<int, 3> velSplits{{36, 72, 104}};
+    bool velXfade = false;
+    SlotPerfConfig perf;
+
     int activeVelLayers = 1;
     std::array<int, kMaxVelLayers> rrCounts{{0, 0, 0, 0}};
     int rrCountInLayer(int velLayerIdx) const {
@@ -55,7 +65,7 @@ struct UiSlotMirror {
     }
 };
 
-class WreckageController : public Steinberg::Vst::EditControllerEx1 {
+class WreckageController : public Steinberg::Vst::EditControllerEx1, public Steinberg::Vst::IMidiMapping {
 public:
     WreckageController();
     ~WreckageController() override = default;
@@ -64,11 +74,21 @@ public:
         return static_cast<Steinberg::Vst::IEditController*>(new WreckageController());
     }
 
+    OBJ_METHODS(WreckageController, EditControllerEx1)
+    DEFINE_INTERFACES
+        DEF_INTERFACE(Steinberg::Vst::IMidiMapping)
+    END_DEFINE_INTERFACES(EditControllerEx1)
+    DELEGATE_REFCOUNT(EditControllerEx1)
+
     Steinberg::tresult PLUGIN_API initialize(Steinberg::FUnknown* context) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API terminate() SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API setComponentState(Steinberg::IBStream* state) SMTG_OVERRIDE;
     Steinberg::IPlugView* PLUGIN_API createView(Steinberg::FIDString name) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API notify(Steinberg::Vst::IMessage* message) SMTG_OVERRIDE;
+    Steinberg::tresult PLUGIN_API getMidiControllerAssignment(
+        Steinberg::int32 busIndex, Steinberg::int16 channel,
+        Steinberg::Vst::CtrlNumber midiControllerNumber,
+        Steinberg::Vst::ParamID& id) SMTG_OVERRIDE;
 
     void uiSetParam(Steinberg::Vst::ParamID id, double normVal, bool beginEnd = true);
     void uiTriggerNote(int midiNote, float vel, bool isOn);
@@ -78,6 +98,14 @@ public:
     void uiResetKit();
     void uiClearSlot(int slotIdx);
     void uiDeleteWaveItem(int slotIdx, int velLayerIdx, int rrIdx);
+    void uiAutoSortVel(int slotIdx);
+    void uiAutoTrimWave(int slotIdx, int velLayerIdx, int rrIdx);
+    void uiAutoNormWave(int slotIdx, int velLayerIdx, int rrIdx);
+    void uiResetWaveTrim(int slotIdx, int velLayerIdx, int rrIdx);
+    void uiSetVelSplits(int slotIdx, int s0, int s1, int s2);
+    void uiSetPerfCfg(int slotIdx);
+    void uiCopySlotPerf(int slotIdx);
+    void uiPasteSlotPerf(int slotIdx);
     void uiResetStage();
     void uiSetStageXY(int slotIdx, float x, float y);
     void uiSetKeyColor(int slotIdx, uint32_t rgb);
@@ -101,6 +129,8 @@ public:
     float liveCpuPct() const { return liveCpuPct_; }
     float liveGrDb() const { return liveGrDb_; }
     float liveOutLevel() const { return liveOutLevel_; }
+    double liveHostBpm() const { return liveHostBpm_; }
+    int liveLastVel127() const { return liveLastVel127_; }
     float livePlayheadNorm() const { return livePlayheadNorm_; }
     int liveActiveVelLayer() const { return liveActiveVelLayer_; }
     int liveActiveRR() const { return liveActiveRR_; }
@@ -123,7 +153,6 @@ public:
             if (notePulseTicks_[static_cast<size_t>(i)] > 0) --notePulseTicks_[static_cast<size_t>(i)];
         }
     }
-
     bool isMidiNoteLive(int note) const {
         if (note < 0 || note >= 128) return false;
         uint64_t mask = (note < 64) ? notesLo_ : notesHi_;
@@ -142,6 +171,8 @@ private:
     float liveCpuPct_ = 0.0f;
     float liveGrDb_ = 0.0f;
     float liveOutLevel_ = 0.0f;
+    double liveHostBpm_ = 120.0;
+    int liveLastVel127_ = 100;
     float livePlayheadNorm_ = -1.0f;
     int liveActiveVelLayer_ = -1;
     int liveActiveRR_ = -1;

@@ -39,13 +39,16 @@ private:
     void drawTabs(const ThemePalette& th);
     void drawSourceTab(const ThemePalette& th);
     void drawStageTab(const ThemePalette& th);
+    void drawPerformTab(const ThemePalette& th);
     void drawMasterFxTab(const ThemePalette& th);
     void drawPunishAndKeyboard(const ThemePalette& th);
-    void drawLibraryBrowserOverlay(const ThemePalette& th);
+    void drawPresetDropdown(const ThemePalette& th);
     void drawSettingsOverlay(const ThemePalette& th);
 
-    void drawFader(float x, float y, float w, float h, float val01, const wchar_t* label, const wchar_t* valStr, const ThemePalette& th, bool accentFill = false, bool enabled = true);
-    void drawText(const wchar_t* text, float x, float y, float w, float h, uint32_t rgb, float sizePt, bool bold = false, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING);
+    void drawFader(float x, float y, float w, float h, float val01, const wchar_t* label, const wchar_t* valStr,
+                   const ThemePalette& th, bool accentFill = false, bool enabled = true);
+    void drawText(const wchar_t* text, float x, float y, float w, float h, uint32_t rgb, float sizePt,
+                  bool bold = false, DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING);
     D2D1_COLOR_F toD2D(uint32_t rgb, float alpha = 1.0f) const;
 
     bool isNotePhysicallyDown(int midiNote) const;
@@ -54,7 +57,9 @@ private:
     void onMouseRightDown(float lx, float ly);
     void onMouseDoubleClick(float lx, float ly);
     void onMouseMove(float lx, float ly);
+    void onMouseHover(float lx, float ly);
     void onMouseUp();
+    void onDropFiles(HDROP hDrop);
     void startInlineRename();
     void commitInlineRename();
     void cancelInlineRename();
@@ -64,6 +69,8 @@ private:
     void openLoadWavDialog();
     void openExportNm6Dialog(bool forceSaveAs);
     void rescanRootDirectory();
+    void rescanCategoryItems(int catIdx);
+    void stepPreset(int delta);
 
     WreckageController* controller_ = nullptr;
     HWND hwnd_ = nullptr;
@@ -77,14 +84,15 @@ private:
     ID2D1SolidColorBrush* brush_ = nullptr;
     std::unordered_map<uint32_t, IDWriteTextFormat*> textFormats_;
 
-    int activeTab_ = 1;          // Default 1 = STAGE & MIX
+    int activeTab_ = 1;          // 0:SOURCE, 1:STAGE & MIX, 2:PERFORM, 3:MASTER FX
+    int stageSubTab_ = 0;        // 0:MIX, 1:DRUM
     int activeFxModule_ = 0;     // 0:FILTER, 1:EQ, 2:COMP, 3:SAT, 4:DELAY, 5:REVERB
     bool stageGridSnap_ = true;
     bool followMidi_ = true;
     int activeBank_ = 0;         // 0: C3-B3, 1: C4-B4, 2: C5-B5
     int selectedSlot_ = 0;
-    int selectedVelLayer_ = 0;   // 0..3 (Max 4 Velocity Layers)
-    int selectedRR_ = 0;         // 0..8 (Max 9 Round-Robins per velocity layer)
+    int selectedVelLayer_ = 0;   // 0..3
+    int selectedRR_ = 0;         // 0..8
     int keyboardOctaveOffset_ = 0;
     bool browserOpen_ = false;
     bool settingsOpen_ = false;
@@ -96,12 +104,15 @@ private:
     float lastDrawnOutLvl_ = -1.0f;
     float lastDrawnPlayhead_ = -2.0f;
     int lastDrawnVoices_ = -1;
+    int lastDrawnVel127_ = -1;
     bool hadActivePulses_ = false;
     int dragTarget_ = 0;
 
     std::vector<std::wstring> browserCategories_;
     std::vector<std::wstring> browserItems_;
     int selectedCategory_ = 0;
+    int hoveredCategory_ = -1;
+    int hoveredItem_ = -1;
     int browserCatScroll_ = 0;
     int browserItemScroll_ = 0;
 

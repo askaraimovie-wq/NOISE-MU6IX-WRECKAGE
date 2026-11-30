@@ -25,8 +25,10 @@ public:
     void onMouseRightDown(float lx, float ly);
     void onMouseDoubleClick(float lx, float ly);
     void onMouseMove(float lx, float ly);
+    void onMouseHover(float lx, float ly);
     void onMouseUp();
     void onMouseWheel(float lx, float deltaY);
+    void onDropFilePaths(const std::vector<std::string>& pathsUtf8, float lx, float ly);
     void onTimerTick();
     void commitInlineRename();
     void cancelInlineRename();
@@ -39,9 +41,10 @@ private:
     void drawTabs(void* ctx, const ThemePalette& th);
     void drawSourceTab(void* ctx, const ThemePalette& th);
     void drawStageTab(void* ctx, const ThemePalette& th);
+    void drawPerformTab(void* ctx, const ThemePalette& th);
     void drawMasterFxTab(void* ctx, const ThemePalette& th);
     void drawPunishAndKeyboard(void* ctx, const ThemePalette& th);
-    void drawLibraryBrowserOverlay(void* ctx, const ThemePalette& th);
+    void drawPresetDropdown(void* ctx, const ThemePalette& th);
     void drawSettingsOverlay(void* ctx, const ThemePalette& th);
 
     void drawFader(void* ctx, float x, float y, float w, float h, float val01,
@@ -58,6 +61,8 @@ private:
     void openLoadWavDialog();
     void openExportNm6Dialog(bool forceSaveAs);
     void rescanRootDirectory();
+    void rescanCategoryItems(int catIdx);
+    void stepPreset(int delta);
 
     WreckageController* controller_ = nullptr;
     void* nsViewRef_ = nullptr;
@@ -67,7 +72,8 @@ private:
     void* fontCacheRef_ = nullptr;
     int renamingSlot_ = -1;
 
-    int activeTab_ = 1;          // Default 1 = STAGE & MIX
+    int activeTab_ = 1;          // 0:SOURCE, 1:STAGE & MIX, 2:PERFORM, 3:MASTER FX
+    int stageSubTab_ = 0;        // 0:MIX, 1:DRUM
     int activeFxModule_ = 0;     // 0:FILTER, 1:EQ, 2:COMP, 3:SAT, 4:DELAY, 5:REVERB
     bool stageGridSnap_ = true;
     bool followMidi_ = true;
@@ -86,12 +92,15 @@ private:
     float lastDrawnOutLvl_ = -1.0f;
     float lastDrawnPlayhead_ = -2.0f;
     int lastDrawnVoices_ = -1;
+    int lastDrawnVel127_ = -1;
     bool hadActivePulses_ = false;
     int dragTarget_ = 0;
 
     std::vector<std::string> browserCategories_;
     std::vector<std::string> browserItems_;
     int selectedCategory_ = 0;
+    int hoveredCategory_ = -1;
+    int hoveredItem_ = -1;
     int browserCatScroll_ = 0;
     int browserItemScroll_ = 0;
 
