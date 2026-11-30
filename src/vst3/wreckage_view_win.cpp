@@ -18,7 +18,90 @@ using namespace Steinberg::Vst;
 
 namespace NoiseMu6ix {
 
-static const wchar_t* kWndClassName = L"NoiseMu6ixWreckageD2DViewClass_v112";
+static const wchar_t* kWndClassName = L"NoiseMu6ixWreckageD2DViewClass_v113";
+
+class WreckageOleDropTarget : public IDropTarget {
+public:
+    explicit WreckageOleDropTarget(WreckageWinView* owner) : owner_(owner) {}
+    void detachOwner() { owner_ = nullptr; }
+
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** ppvObject) override {
+        if (!ppvObject) return E_POINTER;
+        if (riid == IID_IUnknown || riid == IID_IDropTarget) {
+            *ppvObject = static_cast<IDropTarget*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *ppvObject = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&refCount_)); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG c = static_cast<ULONG>(InterlockedDecrement(&refCount_));
+        if (c == 0) delete this;
+        return c;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* pDataObj, DWORD /*grfKeyState*/, POINTL pt, DWORD* pdwEffect) override {
+        canDrop_ = false;
+        if (pDataObj) {
+            FORMATETC fmt{ CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            if (pDataObj->QueryGetData(&fmt) == S_OK) canDrop_ = true;
+        }
+        if (pdwEffect) *pdwEffect = canDrop_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        if (canDrop_ && owner_) owner_->onOleDragOver(pt.x, pt.y);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragOver(DWORD /*grfKeyState*/, POINTL pt, DWORD* pdwEffect) override {
+        if (pdwEffect) *pdwEffect = canDrop_ ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        if (canDrop_ && owner_) owner_->onOleDragOver(pt.x, pt.y);
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE DragLeave() override {
+        canDrop_ = false;
+        if (owner_) owner_->onOleDragLeave();
+        return S_OK;
+    }
+
+    HRESULT STDMETHODCALLTYPE Drop(IDataObject* pDataObj, DWORD /*grfKeyState*/, POINTL pt, DWORD* pdwEffect) override {
+        bool dropped = false;
+        if (pDataObj && owner_) {
+            FORMATETC fmt{ CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
+            STGMEDIUM stg{};
+            if (SUCCEEDED(pDataObj->GetData(&fmt, &stg))) {
+                if (stg.tymed == TYMED_HGLOBAL && stg.hGlobal) {
+                    HDROP hDrop = reinterpret_cast<HDROP>(stg.hGlobal);
+                    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+                    std::vector<std::wstring> paths;
+                    paths.reserve(count);
+                    for (UINT i = 0; i < count; ++i) {
+                        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+                        if (len == 0) continue;
+                        std::wstring path(len, L'\0');
+                        DragQueryFileW(hDrop, i, &path[0], len + 1);
+                        paths.push_back(std::move(path));
+                    }
+                    if (!paths.empty()) {
+                        owner_->onDropFilePaths(paths, pt.x, pt.y);
+                        dropped = true;
+                    }
+                }
+                ReleaseStgMedium(&stg);
+            }
+        }
+        canDrop_ = false;
+        if (owner_) owner_->onOleDragLeave();
+        if (pdwEffect) *pdwEffect = dropped ? DROPEFFECT_COPY : DROPEFFECT_NONE;
+        return S_OK;
+    }
+
+private:
+    LONG refCount_ = 1;
+    WreckageWinView* owner_ = nullptr;
+    bool canDrop_ = false;
+};
 
 static HINSTANCE getPluginModuleHandle() {
     HINSTANCE hInst = nullptr;
@@ -153,7 +236,16 @@ tresult PLUGIN_API WreckageWinView::attached(void* parent, FIDString type) {
         static_cast<HWND>(parent), nullptr, hInst, this);
 
     if (!hwnd_) return kResultFalse;
-    DragAcceptFiles(hwnd_, TRUE);
+
+    HRESULT hrOle = OleInitialize(nullptr);
+    oleInitOk_ = (hrOle == S_OK || hrOle == S_FALSE);
+    dropTarget_ = new WreckageOleDropTarget(this);
+    if (FAILED(RegisterDragDrop(hwnd_, dropTarget_))) {
+        dropTarget_->detachOwner();
+        dropTarget_->Release();
+        dropTarget_ = nullptr;
+        DragAcceptFiles(hwnd_, TRUE);
+    }
 
     if (!d2dFactory_) D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, &d2dFactory_);
     if (!dwFactory_) DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), reinterpret_cast<IUnknown**>(&dwFactory_));
@@ -171,11 +263,22 @@ tresult PLUGIN_API WreckageWinView::removed() {
     cancelInlineRename();
     if (hwnd_) {
         KillTimer(hwnd_, 1);
-        DragAcceptFiles(hwnd_, FALSE);
+        if (dropTarget_) {
+            RevokeDragDrop(hwnd_);
+            dropTarget_->detachOwner();
+            dropTarget_->Release();
+            dropTarget_ = nullptr;
+        } else {
+            DragAcceptFiles(hwnd_, FALSE);
+        }
         SetWindowLongPtrW(hwnd_, GWLP_USERDATA, 0);
         discardDeviceResources();
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
+    }
+    if (oleInitOk_) {
+        OleUninitialize();
+        oleInitOk_ = false;
     }
     return CPluginView::removed();
 }
@@ -328,8 +431,8 @@ void WreckageWinView::drawHeader(const ThemePalette& th) {
     rt_->DrawRectangle(D2D1::RectF(14, 14, 52, 54), brush_, 1.5f);
     drawText(L"N6", 14, 14, 38, 40, contrastText(th.border), 16.0f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    drawText(L"WRECKAGE", 58, 12, 166, 44, th.textPrimary, 30.0f, true);
-    drawText(L"v" WRECKAGE_VERSION_STR, 222, 34, 46, 18, th.textPrimary, 9.5f, true);
+    drawText(L"WRECKAGE", 58, 12, 168, 44, th.textPrimary, 24.5f, true);
+    drawText(L"v" WRECKAGE_VERSION_STR, 224, 34, 44, 18, th.textPrimary, 9.2f, true);
 
     // Cascading Preset Box with left down-arrow (272..486) + right < > buttons (486..530)
     brush_->SetColor(toD2D(th.panelBg));
@@ -456,8 +559,9 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
         uint32_t fillCol = (hasSamp && sl.hasCustomColor) ? sl.keyColor : (sel ? 0xF3E6DCu : 0xFFFFFFu);
         brush_->SetColor(toD2D(fillCol));
         rt_->FillRectangle(D2D1::RectF(kx, pmY, kx + wKeyW, pmY + pmH), brush_);
-        brush_->SetColor(toD2D(sel ? th.accent : 0x181C22u));
-        rt_->DrawRectangle(D2D1::RectF(kx, pmY, kx + wKeyW, pmY + pmH), brush_, sel ? 2.6f : 1.2f);
+        bool dropHov = (dropHoverSlot_ == sIdx);
+        brush_->SetColor(toD2D(dropHov ? 0x28CD41u : (sel ? th.accent : 0x181C22u)));
+        rt_->DrawRectangle(D2D1::RectF(kx, pmY, kx + wKeyW, pmY + pmH), brush_, (dropHov || sel) ? 2.8f : 1.2f);
 
         uint32_t txtCol = (hasSamp && sl.hasCustomColor) ? 0xFFFFFFu : 0x181C22u;
         std::wstring lbl = midiNoteName(sl.midiNote) + L"\n" + (hasSamp ? toWide(sl.name) : L"EMPTY");
@@ -482,8 +586,9 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
         uint32_t fillCol = (hasSamp && sl.hasCustomColor) ? sl.keyColor : 0x181C22u;
         brush_->SetColor(toD2D(fillCol));
         rt_->FillRectangle(D2D1::RectF(kx, pmY, kx + bKeyW, pmY + bKeyH), brush_);
-        brush_->SetColor(toD2D(sel ? th.accent : 0x000000u));
-        rt_->DrawRectangle(D2D1::RectF(kx, pmY, kx + bKeyW, pmY + bKeyH), brush_, sel ? 2.2f : 1.0f);
+        bool dropHov = (dropHoverSlot_ == sIdx);
+        brush_->SetColor(toD2D(dropHov ? 0x28CD41u : (sel ? th.accent : 0x000000u)));
+        rt_->DrawRectangle(D2D1::RectF(kx, pmY, kx + bKeyW, pmY + bKeyH), brush_, (dropHov || sel) ? 2.6f : 1.0f);
         if (sel) {
             brush_->SetColor(toD2D(th.accent));
             rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx + bKeyW * 0.5f, pmY + bKeyH - 10.0f), 4.5f, 4.5f), brush_);
@@ -504,121 +609,47 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
     drawBottomBtn(218, 90, L"CLEAR KEY",  false);
     drawBottomBtn(314, 88, L"RESET KIT",  false);
 
-    // RIGHT: OPTION #1 VERTICAL VELOCITY STACK + WIDE RR + WAVE EDITOR + LOOP/SYNC + 2x2 FADERS
+    // RIGHT: SINGLE-VELOCITY + 9 ROUND ROBIN + FULL-WIDTH WAVE EDITOR (372x266)
     auto& sl = controller_->slotMirror(selectedSlot_);
     brush_->SetColor(toD2D(th.panelBg));
     rt_->FillRectangle(D2D1::RectF(428, 118, 824, 626), brush_);
     brush_->SetColor(toD2D(th.border));
     rt_->DrawRectangle(D2D1::RectF(428, 118, 824, 626), brush_, 1.6f);
 
-    selectedVelLayer_ = std::clamp(selectedVelLayer_, 0, kMaxVelLayers - 1);
-    int nRRs = sl.rrCountInLayer(selectedVelLayer_);
+    selectedVelLayer_ = 0;
+    int nRRs = sl.rrCountInLayer(0);
     if (selectedRR_ >= nRRs) selectedRR_ = std::max(0, nRRs - 1);
 
-    // Row 1 (y:124..146): Spacious RR 1..9 + AUTO + DEL
-    drawText(L"RR:", 440, 124, 24, 22, th.textPrimary, 9.0f, true);
+    // Row 1 (y:124..146): Wide RR 1..9 + DEL
+    drawText(L"RR:", 440, 124, 24, 22, th.textPrimary, 9.2f, true);
     for (int r = 0; r < kMaxRoundRobins; ++r) {
-        float rx = 466.0f + r * 26.0f;
+        float rx = 466.0f + r * 32.0f;
         bool exists = (r < nRRs);
         bool selR = (exists && r == selectedRR_);
         brush_->SetColor(toD2D(selR ? th.accent : (exists ? th.panelBg : th.headerBg)));
-        rt_->FillRectangle(D2D1::RectF(rx, 124, rx + 23, 146), brush_);
+        rt_->FillRectangle(D2D1::RectF(rx, 124, rx + 29, 146), brush_);
         brush_->SetColor(toD2D(th.border));
-        rt_->DrawRectangle(D2D1::RectF(rx, 124, rx + 23, 146), brush_, 1.1f);
+        rt_->DrawRectangle(D2D1::RectF(rx, 124, rx + 29, 146), brush_, 1.1f);
         std::wstring rLbl = std::to_wstring(r + 1);
-        drawText(rLbl.c_str(), rx, 124, 23, 22, selR ? 0xFFFFFFu : (exists ? th.textPrimary : th.textMuted), 8.6f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+        drawText(rLbl.c_str(), rx, 124, 29, 22, selR ? 0xFFFFFFu : (exists ? th.textPrimary : th.textMuted), 8.8f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
-    // AUTO SORT Velocity Button (706..762)
-    brush_->SetColor(toD2D(th.border));
-    rt_->FillRectangle(D2D1::RectF(706, 124, 762, 146), brush_);
-    drawText(L"AUTO", 706, 124, 56, 22, contrastText(th.border), 8.4f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-    // DEL Button (768..812)
+    // DEL Button (758..812)
     brush_->SetColor(toD2D(th.headerBg));
-    rt_->FillRectangle(D2D1::RectF(768, 124, 812, 146), brush_);
+    rt_->FillRectangle(D2D1::RectF(758, 124, 812, 146), brush_);
     brush_->SetColor(toD2D(th.border));
-    rt_->DrawRectangle(D2D1::RectF(768, 124, 812, 146), brush_, 1.1f);
-    drawText(L"DEL", 768, 124, 44, 22, nRRs > 0 ? th.accent : th.textMuted, 8.4f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+    rt_->DrawRectangle(D2D1::RectF(758, 124, 812, 146), brush_, 1.1f);
+    drawText(L"DEL", 758, 124, 54, 22, nRRs > 0 ? th.accent : th.textMuted, 8.6f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    // Row 2 LEFT: OPTION #1 VERTICAL VELOCITY STACK BAR (x:440..500, y:152..418)
-    float vx = 440.0f, vy = 152.0f, vw = 60.0f, vh = 266.0f;
-    brush_->SetColor(toD2D(th.bg));
-    rt_->FillRectangle(D2D1::RectF(vx, vy, vx + vw, vy + vh), brush_);
-    brush_->SetColor(toD2D(th.headerBg));
-    rt_->FillRectangle(D2D1::RectF(vx, vy, vx + vw, vy + 18), brush_);
-    drawText(L"VEL 127", vx, vy, vw, 18, th.textPrimary, 7.2f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
-
-    float stackY = vy + 18.0f, stackH = 226.0f;
-    auto velToY = [&](int vel) -> float {
-        float u = static_cast<float>(std::clamp(vel, 1, 127) - 1) / 126.0f;
-        return stackY + (1.0f - u) * stackH;
-    };
-
-    int vMin[4] = { 1, sl.velSplits[0] + 1, sl.velSplits[1] + 1, sl.velSplits[2] + 1 };
-    int vMax[4] = { sl.velSplits[0], sl.velSplits[1], sl.velSplits[2], 127 };
-    const wchar_t* vNames[4] = { L"V1\nSOFT", L"V2\nMED", L"V3\nHARD", L"V4\nMAX" };
-
-    for (int vl = 0; vl < 4; ++vl) {
-        float yTop = velToY(vMax[vl]);
-        float yBot = velToY(vMin[vl]);
-        bool isSel = (vl == selectedVelLayer_);
-        bool hasS = (sl.rrCounts[vl] > 0);
-        uint32_t bgc = isSel ? th.accent : (hasS ? th.panelBg : th.bg);
-        brush_->SetColor(toD2D(bgc));
-        rt_->FillRectangle(D2D1::RectF(vx, yTop, vx + vw, yBot), brush_);
-    }
-
-    // Live MIDI Input Velocity Marker (behind text so labels remain 100% legible)
-    int liveV = controller_->liveLastVel127();
-    float lyHit = velToY(liveV);
-    brush_->SetColor(toD2D(0x28CD41u, 0.55f));
-    rt_->FillRectangle(D2D1::RectF(vx + 1, lyHit - 2.0f, vx + vw - 1, lyHit + 2.0f), brush_);
-
-    for (int vl = 0; vl < 4; ++vl) {
-        float yTop = velToY(vMax[vl]);
-        float yBot = velToY(vMin[vl]);
-        float lh = yBot - yTop;
-        bool isSel = (vl == selectedVelLayer_);
-        bool hasS = (sl.rrCounts[vl] > 0);
-        uint32_t tc = isSel ? 0xFFFFFFu : (hasS ? th.textPrimary : th.textMuted);
-        if (lh >= 24.0f) {
-            drawText(vNames[vl], vx, yTop + 1, vw, lh - 12, tc, 7.6f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
-            wchar_t rngTxt[20];
-            swprintf(rngTxt, 20, L"%d-%d", vMin[vl], vMax[vl]);
-            drawText(rngTxt, vx, yBot - 13, vw, 12, isSel ? 0xFFE8DDu : th.textMuted, 6.8f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
-        }
-    }
-
-    // Draggable split dividers
-    for (int sp = 0; sp < 3; ++sp) {
-        float sy = velToY(sl.velSplits[sp]);
-        brush_->SetColor(toD2D(th.border));
-        rt_->DrawLine(D2D1::Point2F(vx, sy), D2D1::Point2F(vx + vw, sy), brush_, 1.6f);
-        brush_->SetColor(toD2D(th.panelBg));
-        rt_->FillRectangle(D2D1::RectF(vx + 20, sy - 2.5f, vx + 40, sy + 2.5f), brush_);
-        brush_->SetColor(toD2D(th.border));
-        rt_->DrawRectangle(D2D1::RectF(vx + 20, sy - 2.5f, vx + 40, sy + 2.5f), brush_, 1.0f);
-    }
-
-    // Bottom XF: ON/OFF footer (y:396..418)
-    brush_->SetColor(toD2D(sl.velXfade ? th.accent : th.headerBg));
-    rt_->FillRectangle(D2D1::RectF(vx, vy + vh - 22, vx + vw, vy + vh), brush_);
-    brush_->SetColor(toD2D(th.border));
-    rt_->DrawLine(D2D1::Point2F(vx, vy + vh - 22), D2D1::Point2F(vx + vw, vy + vh - 22), brush_, 1.1f);
-    drawText(sl.velXfade ? L"XF: ON" : L"XF: OFF", vx, vy + vh - 22, vw, 22, sl.velXfade ? 0xFFFFFFu : th.textPrimary, 7.8f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
-    brush_->SetColor(toD2D(th.border));
-    rt_->DrawRectangle(D2D1::RectF(vx, vy, vx + vw, vy + vh), brush_, 1.3f);
-
-    // Row 2 RIGHT: WAVE EDITOR (x:506..812, w:306, y:152..418, h:266)
-    float wx = 506.0f, wy = 152.0f, ww = 306.0f, wh = 266.0f;
+    // Row 2: FULL-WIDTH WAVE EDITOR (x:440..812, w:372, y:152..418, h:266)
+    float wx = 440.0f, wy = 152.0f, ww = 372.0f, wh = 266.0f;
     float waveAreaH = wh - 22.0f;
     brush_->SetColor(toD2D(th.bg));
     rt_->FillRectangle(D2D1::RectF(wx, wy, wx + ww, wy + wh), brush_);
 
     bool isNormed = false;
-    if (nRRs > 0 && selectedRR_ < static_cast<int>(sl.velLayers[selectedVelLayer_].rrs.size())) {
-        const auto& wi = sl.velLayers[selectedVelLayer_].rrs[static_cast<size_t>(selectedRR_)];
+    if (nRRs > 0 && selectedRR_ < static_cast<int>(sl.velLayers[0].rrs.size())) {
+        const auto& wi = sl.velLayers[0].rrs[static_cast<size_t>(selectedRR_)];
         isNormed = (std::fabs(wi.normGain - 1.0f) > 0.02f);
         float midY = wy + waveAreaH * 0.5f;
         brush_->SetColor(toD2D(th.textMuted, 0.30f));
@@ -630,7 +661,6 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
         float xFadeIn  = xStart + wi.fadeInNorm * regW;
         float xFadeOut = xEnd - wi.fadeOutNorm * regW;
 
-        // 4-Beat BPM Sync Grid when LOOP: BPM SYNC is ON
         if (sl.loopMode == LoopMode::BpmSync) {
             for (int beat = 0; beat < 4; ++beat) {
                 float bxp = xStart + (beat / 4.0f) * regW;
@@ -654,11 +684,10 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
 
             float fadeGain = 1.0f;
             if (inRegion && sl.loopMode == LoopMode::Off) {
-                if (bxPos < xFadeIn && (xFadeIn - xStart) > 1.0f) {
+                if (bxPos < xFadeIn && (xFadeIn - xStart) > 1.0f)
                     fadeGain = std::clamp((bxPos - xStart) / (xFadeIn - xStart), 0.05f, 1.0f);
-                } else if (bxPos > xFadeOut && (xEnd - xFadeOut) > 1.0f) {
+                else if (bxPos > xFadeOut && (xEnd - xFadeOut) > 1.0f)
                     fadeGain = std::clamp((xEnd - bxPos) / (xEnd - xFadeOut), 0.05f, 1.0f);
-                }
             }
             float pk = std::clamp(wi.peaks[static_cast<size_t>(srcBin)] * wi.normGain, 0.0f, 1.0f) * (inRegion ? fadeGain : 1.0f);
             float hHalf = std::max(1.0f, pk * (waveAreaH * 0.44f));
@@ -693,8 +722,10 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
     rt_->FillRectangle(D2D1::RectF(wx, wy + waveAreaH, wx + ww, wy + wh), brush_);
     brush_->SetColor(toD2D(th.border));
     rt_->DrawLine(D2D1::Point2F(wx, wy + waveAreaH), D2D1::Point2F(wx + ww, wy + waveAreaH), brush_, 1.1f);
-    std::wstring wInfo = midiNoteName(sl.midiNote) + L" : " + toWide(sl.name);
-    drawText(wInfo.c_str(), wx + 6, wy + waveAreaH, 166, 22, th.textPrimary, 7.8f, true);
+    wchar_t wInfo[96];
+    swprintf(wInfo, 96, L"%s : %s  |  RR %d/%d", midiNoteName(sl.midiNote).c_str(), toWide(sl.name).c_str(),
+             nRRs > 0 ? (selectedRR_ + 1) : 0, nRRs);
+    drawText(wInfo, wx + 6, wy + waveAreaH, 224, 22, th.textPrimary, 7.8f, true);
 
     auto drawMiniWaveBtn = [&](float x, float w, const wchar_t* lbl, bool active) {
         brush_->SetColor(toD2D(active ? th.accent : th.panelBg));
@@ -707,8 +738,8 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
     drawMiniWaveBtn(721, 40, L"NORM", isNormed);
     drawMiniWaveBtn(764, 44, L"RST",  false);
 
-    brush_->SetColor(toD2D(th.border));
-    rt_->DrawRectangle(D2D1::RectF(wx, wy, wx + ww, wy + wh), brush_, 1.3f);
+    brush_->SetColor(toD2D(dropHoverSlot_ >= 0 ? 0x28CD41u : th.border));
+    rt_->DrawRectangle(D2D1::RectF(wx, wy, wx + ww, wy + wh), brush_, dropHoverSlot_ >= 0 ? 2.2f : 1.3f);
 
     // COLOR Row (y:427..445)
     drawText(L"COLOR:", 440, 427, 52, 18, th.textMuted, 8.8f, true);
@@ -1024,12 +1055,9 @@ void WreckageWinView::drawPerformTab(const ThemePalette& th) {
     brush_->SetColor(toD2D(th.accent));
     rt_->FillRectangle(D2D1::RectF(bxPos, 262, bxPos + 10.0f, 278), brush_);
 
-    // Right: CC# / MIDI VEL / VOICE CANCEL (576..810)
-    wchar_t ccLbl[32];
-    swprintf(ccLbl, 32, L"CC#: %d (%s)", pf.ccNumber, pf.ccNumber == 11 ? L"EXPRESSION" : L"MODWHEEL");
-    drawToggle(576, 144, 234, 34, ccLbl, !pf.useMidiVel, th.border);
-    drawToggle(576, 190, 112, 66, pf.useMidiVel ? L"MIDI VEL\nACTIVE" : L"CC# CTRL\nACTIVE", pf.useMidiVel, th.accent);
-    drawToggle(698, 190, 112, 66, pf.voiceCancel ? L"VOICE\nCANCEL: ON" : L"VOICE\nCANCEL: OFF", pf.voiceCancel, th.accent);
+    // Right: Clean VOICE CANCEL + RESET CURVE (576..810)
+    drawToggle(576, 144, 234, 62, pf.voiceCancel ? L"VOICE CANCEL: ON\n(CLEAN CUT SAME KEY)" : L"VOICE CANCEL: OFF\n(POLYPHONIC OVERLAP)", pf.voiceCancel, th.accent);
+    drawToggle(576, 216, 234, 40, L"RESET VELOCITY CURVE", false, th.border);
 
     // BOTTOM PANEL: PER-KEY PERFORMANCE + DYNAMIC MODE SUB-SETTINGS + RANDOM (y:298..626)
     brush_->SetColor(toD2D(th.panelBg));
@@ -1090,14 +1118,18 @@ void WreckageWinView::drawPerformTab(const ThemePalette& th) {
         drawFader(44, 480, 492, 16, pf.perfAmt,  L"AMT (GRACE HIT LEVEL)", vA, th, true, pf.perfOn);
         drawFader(44, 554, 492, 16, pf.perfRate, L"RATE (FLAM TIGHTNESS)", vB, th, false, pf.perfOn);
     } else if (pf.perfMode == PerfMode::Roll) {
-        drawText(L"ROLL DYNAMICS SOURCE", 44, 416, 180, 18, th.textMuted, 9.0f, true);
-        const wchar_t* srcs[3] = { L"VELOCITY", L"MODWHEEL", L"EXPRESSION" };
-        for (int rs = 0; rs < 3; ++rs) {
-            drawToggle(44, 442.0f + rs * 50.0f, 174, 38, srcs[rs], pf.perfRollSource == rs, th.accent);
+        drawText(L"ROLL SETTINGS (HOLD KEY FOR CONTINUOUS ROLL)", 44, 416, 496, 18, th.textMuted, 9.0f, true);
+        bool rollSync = (pf.perfRollSource != 0);
+        drawToggle(44, 456, 174, 48, rollSync ? L"TEMPO SYNC: ON\n(BPM LOCKED)" : L"TEMPO SYNC: OFF\n(FREE SPEED)", rollSync, th.accent);
+        if (rollSync) {
+            static const wchar_t* kRollRates[6] = { L"1/4", L"1/8", L"1/8T", L"1/16", L"1/16T", L"1/32" };
+            int rIdx = std::clamp(static_cast<int>(std::round(pf.perfRate * 5.0f)), 0, 5);
+            swprintf(vA, 32, L"%s", kRollRates[rIdx]);
+        } else {
+            double rollMs = 35.0 + (1.0 - pf.perfRate) * 165.0;
+            swprintf(vA, 32, L"%.0f ms", rollMs);
         }
-        double rollMs = 35.0 + (1.0 - pf.perfRate) * 165.0;
-        swprintf(vA, 32, L"%.0f ms", rollMs);
-        drawFader(238, 502, 298, 16, pf.perfRate, L"ROLL RATE (SPEED)", vA, th, true, pf.perfOn);
+        drawFader(238, 474, 298, 16, pf.perfRate, L"ROLL RATE (SPEED)", vA, th, true, pf.perfOn);
     } else {
         // REPEAT Mode
         static const wchar_t* kRepRates[6] = { L"1/4", L"1/8", L"1/8T", L"1/16", L"1/16T", L"1/32" };
@@ -2143,45 +2175,80 @@ void WreckageWinView::stepPreset(int delta) {
     InvalidateRect(hwnd_, nullptr, FALSE);
 }
 
-void WreckageWinView::onDropFiles(HDROP hDrop) {
-    if (!hDrop || !controller_) return;
-    POINT pt{};
-    DragQueryPoint(hDrop, &pt);
+void WreckageWinView::onOleDragOver(LONG screenX, LONG screenY) {
+    if (!hwnd_) return;
+    POINT pt{ screenX, screenY };
+    ScreenToClient(hwnd_, &pt);
     float lx = static_cast<float>(pt.x) / std::max(0.1f, uiScale_);
     float ly = static_cast<float>(pt.y) / std::max(0.1f, uiScale_);
-
-    int targetSlot = selectedSlot_;
+    int newHov = selectedSlot_;
     if (activeTab_ == 0) {
+        int hit = hitTestPianoKeyMapNote(lx, ly);
+        if (hit >= 0) newHov = hit;
+    }
+    if (newHov != dropHoverSlot_) {
+        dropHoverSlot_ = newHov;
+        InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void WreckageWinView::onOleDragLeave() {
+    if (dropHoverSlot_ != -1) {
+        dropHoverSlot_ = -1;
+        if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+    }
+}
+
+void WreckageWinView::onDropFilePaths(const std::vector<std::wstring>& paths, LONG screenX, LONG screenY) {
+    if (!controller_ || paths.empty()) return;
+    int targetSlot = selectedSlot_;
+    if (hwnd_ && activeTab_ == 0) {
+        POINT pt{ screenX, screenY };
+        ScreenToClient(hwnd_, &pt);
+        float lx = static_cast<float>(pt.x) / std::max(0.1f, uiScale_);
+        float ly = static_cast<float>(pt.y) / std::max(0.1f, uiScale_);
         int hit = hitTestPianoKeyMapNote(lx, ly);
         if (hit >= 0) { targetSlot = hit; selectedSlot_ = hit; }
     }
 
-    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
     int wavLoadedCount = 0;
-    for (UINT i = 0; i < count; ++i) {
-        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
-        if (len == 0) continue;
-        std::wstring path(len, L'\0');
-        DragQueryFileW(hDrop, i, &path[0], len + 1);
+    for (const auto& path : paths) {
         std::filesystem::path fp(path);
         if (hasExtCI(fp, L".nm6")) {
             controller_->uiLoadNm6File(path);
             controller_->activePresetName() = toUtf8(fp.stem().wstring());
             break;
         } else if (hasExtCI(fp, L".wav")) {
-            controller_->uiLoadWavFile(targetSlot, path, selectedVelLayer_);
+            controller_->uiLoadWavFile(targetSlot, path, 0);
             ++wavLoadedCount;
         }
     }
-    DragFinish(hDrop);
-
-    if (wavLoadedCount >= 2 && wavLoadedCount <= 4) {
-        controller_->uiAutoSortVel(targetSlot);
-    }
+    dropHoverSlot_ = -1;
     if (wavLoadedCount > 0) {
-        controller_->uiSelectSlot(targetSlot, selectedVelLayer_);
+        selectedVelLayer_ = 0;
+        controller_->uiSelectSlot(targetSlot, 0);
     }
-    InvalidateRect(hwnd_, nullptr, FALSE);
+    if (hwnd_) InvalidateRect(hwnd_, nullptr, FALSE);
+}
+
+void WreckageWinView::onDropFiles(HDROP hDrop) {
+    if (!hDrop || !controller_) return;
+    POINT pt{};
+    DragQueryPoint(hDrop, &pt);
+    if (hwnd_) ClientToScreen(hwnd_, &pt);
+
+    UINT count = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+    std::vector<std::wstring> paths;
+    paths.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        UINT len = DragQueryFileW(hDrop, i, nullptr, 0);
+        if (len == 0) continue;
+        std::wstring path(len, L'\0');
+        DragQueryFileW(hDrop, i, &path[0], len + 1);
+        paths.push_back(std::move(path));
+    }
+    DragFinish(hDrop);
+    onDropFilePaths(paths, pt.x, pt.y);
 }
 
 void WreckageWinView::onMouseHover(float lx, float ly) {
@@ -2490,55 +2557,28 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
             else if (lx >= 314 && lx <= 402) { controller_->uiResetKit(); selectedRR_ = 0; }
         } else if (ly >= 124 && ly <= 146) {
             auto& sl = controller_->slotMirror(selectedSlot_);
-            if (lx >= 466 && lx <= 700) {
-                int r = std::clamp(static_cast<int>((lx - 466.0f) / 26.0f), 0, kMaxRoundRobins - 1);
-                if (r < sl.rrCountInLayer(selectedVelLayer_)) {
+            if (lx >= 466 && lx <= 754) {
+                int r = std::clamp(static_cast<int>((lx - 466.0f) / 32.0f), 0, kMaxRoundRobins - 1);
+                if (r < sl.rrCountInLayer(0)) {
                     selectedRR_ = r;
-                    controller_->uiRequestWave(selectedSlot_, selectedVelLayer_, selectedRR_);
+                    controller_->uiRequestWave(selectedSlot_, 0, selectedRR_);
                 }
-            } else if (lx >= 706 && lx <= 762) {
-                controller_->uiAutoSortVel(selectedSlot_);
-            } else if (lx >= 768 && lx <= 812 && sl.rrCountInLayer(selectedVelLayer_) > 0) {
-                controller_->uiDeleteWaveItem(selectedSlot_, selectedVelLayer_, selectedRR_);
+            } else if (lx >= 758 && lx <= 812 && sl.rrCountInLayer(0) > 0) {
+                controller_->uiDeleteWaveItem(selectedSlot_, 0, selectedRR_);
                 selectedRR_ = std::max(0, selectedRR_ - 1);
             }
-        } else if (lx >= 440 && lx <= 500 && ly >= 152 && ly <= 418) {
-            // Option #1 Vertical Velocity Stack Bar click / drag splits / XF toggle
-            auto& sl = controller_->slotMirror(selectedSlot_);
+        } else if (lx >= 440 && lx <= 812 && ly >= 152 && ly <= 418) {
+            // Full-Width Wave Editor + Footer buttons (TRIM / NORM / RST)
             if (ly >= 396) {
-                controller_->uiSetSlotProp(selectedSlot_, 19, sl.velXfade ? 0 : 1, 0.0);
-            } else if (ly >= 170) {
-                float stackY = 170.0f, stackH = 226.0f;
-                auto velToY = [&](int vel) -> float {
-                    return stackY + (1.0f - static_cast<float>(vel - 1) / 126.0f) * stackH;
-                };
-                int hitSplit = -1;
-                for (int sp = 0; sp < 3; ++sp) {
-                    if (std::fabs(ly - velToY(sl.velSplits[sp])) <= 7.0f) { hitSplit = sp; break; }
-                }
-                if (hitSplit >= 0) {
-                    dragTarget_ = 130 + hitSplit;
-                } else {
-                    float u = 1.0f - std::clamp((ly - stackY) / stackH, 0.0f, 1.0f);
-                    int v127 = std::clamp(static_cast<int>(std::round(1.0f + u * 126.0f)), 1, 127);
-                    int vl = (v127 > sl.velSplits[2]) ? 3 : ((v127 > sl.velSplits[1]) ? 2 : ((v127 > sl.velSplits[0]) ? 1 : 0));
-                    selectedVelLayer_ = vl;
-                    selectedRR_ = 0;
-                    controller_->uiSelectSlot(selectedSlot_, selectedVelLayer_);
-                }
-            }
-        } else if (lx >= 506 && lx <= 812 && ly >= 152 && ly <= 418) {
-            // Wave Editor + Footer buttons (TRIM / NORM / RST)
-            if (ly >= 396) {
-                if (lx >= 678 && lx <= 718) controller_->uiAutoTrimWave(selectedSlot_, selectedVelLayer_, selectedRR_);
-                else if (lx >= 721 && lx <= 761) controller_->uiAutoNormWave(selectedSlot_, selectedVelLayer_, selectedRR_);
-                else if (lx >= 764 && lx <= 808) controller_->uiResetWaveTrim(selectedSlot_, selectedVelLayer_, selectedRR_);
+                if (lx >= 678 && lx <= 718) controller_->uiAutoTrimWave(selectedSlot_, 0, selectedRR_);
+                else if (lx >= 721 && lx <= 761) controller_->uiAutoNormWave(selectedSlot_, 0, selectedRR_);
+                else if (lx >= 764 && lx <= 808) controller_->uiResetWaveTrim(selectedSlot_, 0, selectedRR_);
             } else {
                 auto& sl = controller_->slotMirror(selectedSlot_);
-                auto& rrs = sl.velLayers[selectedVelLayer_].rrs;
+                auto& rrs = sl.velLayers[0].rrs;
                 if (selectedRR_ >= 0 && selectedRR_ < static_cast<int>(rrs.size())) {
                     const auto& wi = rrs[static_cast<size_t>(selectedRR_)];
-                    float wx = 506.0f, ww = 306.0f;
+                    float wx = 440.0f, ww = 372.0f;
                     float xStart = wx + wi.startNorm * ww;
                     float xEnd   = wx + wi.endNorm * ww;
                     float regW   = std::max(4.0f, xEnd - xStart);
@@ -2676,14 +2716,14 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
             }
         }
     }
-    // TAB 2: PERFORM
+    // TAB 2: PERFORM (FIXED left-column ly bounds so CRESC, SWELL 1/4, ROLL, REPEAT all click cleanly!)
     else if (activeTab_ == 2) {
         auto& pf = controller_->slotMirror(selectedSlot_).perf;
-        if (lx >= 28 && lx <= 194) {
-            if (ly >= 150 && ly <= 198) {
+        if (lx >= 28 && lx <= 194 && ly >= 150 && ly <= 256) {
+            if (ly <= 198) {
                 bool cur = controller_->getParamNormalized(kParamGlobalRR) >= 0.5;
                 controller_->uiSetParam(kParamGlobalRR, cur ? 0.0 : 1.0);
-            } else if (ly >= 208 && ly <= 256) {
+            } else if (ly >= 208) {
                 bool cur = controller_->getParamNormalized(kParamGlobalVelRand) >= 0.5;
                 controller_->uiSetParam(kParamGlobalVelRand, cur ? 0.0 : 1.0);
             }
@@ -2694,9 +2734,13 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
         } else if (lx >= 228 && lx <= 544 && ly >= 258 && ly <= 284) {
             dragTarget_ = 142; onMouseMove(lx, ly);
         } else if (lx >= 576 && lx <= 810 && ly >= 144 && ly <= 256) {
-            if (ly <= 178) { pf.ccNumber = (pf.ccNumber == 1) ? 11 : 1; controller_->uiSetPerfCfg(selectedSlot_); }
-            else if (ly >= 190 && lx <= 688) { pf.useMidiVel = !pf.useMidiVel; controller_->uiSetPerfCfg(selectedSlot_); }
-            else if (ly >= 190 && lx >= 698) { pf.voiceCancel = !pf.voiceCancel; controller_->uiSetPerfCfg(selectedSlot_); }
+            if (ly <= 206) {
+                pf.voiceCancel = !pf.voiceCancel;
+                controller_->uiSetPerfCfg(selectedSlot_);
+            } else if (ly >= 216) {
+                pf.velCurveMin = 0.0f; pf.velCurveMax = 1.0f; pf.velCurveBend = 0.0f;
+                controller_->uiSetPerfCfg(selectedSlot_);
+            }
         } else if (ly >= 308 && ly <= 338) {
             if (lx >= 326 && lx <= 522) { pf.perfOn = !pf.perfOn; controller_->uiSetPerfCfg(selectedSlot_); }
             else if (lx >= 636 && lx <= 718) controller_->uiCopySlotPerf(selectedSlot_);
@@ -2719,10 +2763,10 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
                 if (ly >= 460 && ly <= 506) { dragTarget_ = 144; onMouseMove(lx, ly); }
                 else if (ly >= 534 && ly <= 580) { dragTarget_ = 143; onMouseMove(lx, ly); }
             } else if (pf.perfMode == PerfMode::Roll) {
-                if (lx >= 44 && lx <= 218 && ly >= 442 && ly <= 580) {
-                    pf.perfRollSource = std::clamp(static_cast<int>((ly - 442.0f) / 50.0f), 0, 2);
+                if (lx >= 44 && lx <= 218 && ly >= 456 && ly <= 504) {
+                    pf.perfRollSource = (pf.perfRollSource == 0) ? 1 : 0;
                     controller_->uiSetPerfCfg(selectedSlot_);
-                } else if (lx >= 234 && lx <= 540 && ly >= 482 && ly <= 530) {
+                } else if (lx >= 234 && lx <= 540 && ly >= 454 && ly <= 504) {
                     dragTarget_ = 147; onMouseMove(lx, ly);
                 }
             } else {
@@ -2879,10 +2923,10 @@ void WreckageWinView::onMouseMove(float lx, float ly) {
         controller_->uiSetSlotProp(selectedSlot_, props[idx], 0, std::clamp((lx - x0) / 376.0f, 0.0f, 1.0f));
     } else if (dragTarget_ >= 50 && dragTarget_ <= 53) {
         auto& sl = controller_->slotMirror(selectedSlot_);
-        auto& rrs = sl.velLayers[selectedVelLayer_].rrs;
+        auto& rrs = sl.velLayers[0].rrs;
         if (selectedRR_ >= 0 && selectedRR_ < static_cast<int>(rrs.size())) {
             auto& wi = rrs[static_cast<size_t>(selectedRR_)];
-            float wx = 506.0f, ww = 306.0f;
+            float wx = 440.0f, ww = 372.0f;
             if (dragTarget_ == 50) wi.startNorm = std::clamp((lx - wx) / ww, 0.0f, wi.endNorm - 0.02f);
             else if (dragTarget_ == 51) wi.endNorm = std::clamp((lx - wx) / ww, wi.startNorm + 0.02f, 1.0f);
             else if (dragTarget_ == 52) {

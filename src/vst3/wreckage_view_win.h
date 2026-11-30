@@ -5,6 +5,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <ole2.h>
 #include <d2d1.h>
 #include <dwrite.h>
 #include "public.sdk/source/common/pluginview.h"
@@ -14,6 +15,8 @@
 #include <unordered_map>
 
 namespace NoiseMu6ix {
+
+class WreckageOleDropTarget;
 
 class WreckageWinView : public Steinberg::CPluginView {
 public:
@@ -25,6 +28,11 @@ public:
     Steinberg::tresult PLUGIN_API removed() SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API onSize(Steinberg::ViewRect* newSize) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API canResize() SMTG_OVERRIDE { return Steinberg::kResultTrue; }
+
+    // COM OLE IDropTarget callbacks (FL Studio Browser, Edison & Windows Explorer)
+    void onOleDragOver(LONG screenX, LONG screenY);
+    void onOleDragLeave();
+    void onDropFilePaths(const std::vector<std::wstring>& paths, LONG screenX, LONG screenY);
 
 private:
     static LRESULT CALLBACK wndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -74,6 +82,9 @@ private:
 
     WreckageController* controller_ = nullptr;
     HWND hwnd_ = nullptr;
+    WreckageOleDropTarget* dropTarget_ = nullptr;
+    bool oleInitOk_ = false;
+    int dropHoverSlot_ = -1;
     HWND renameEdit_ = nullptr;
     WNDPROC origEditProc_ = nullptr;
     int renamingSlot_ = -1;

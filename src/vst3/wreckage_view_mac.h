@@ -28,6 +28,8 @@ public:
     void onMouseHover(float lx, float ly);
     void onMouseUp();
     void onMouseWheel(float lx, float deltaY);
+    void onDragOver(float lx, float ly);
+    void onDragLeave();
     void onDropFilePaths(const std::vector<std::string>& pathsUtf8, float lx, float ly);
     void onTimerTick();
     void commitInlineRename();
@@ -71,6 +73,7 @@ private:
     void* renameDelegateRef_ = nullptr;
     void* fontCacheRef_ = nullptr;
     int renamingSlot_ = -1;
+    int dropHoverSlot_ = -1;
 
     int activeTab_ = 1;          // 0:SOURCE, 1:STAGE & MIX, 2:PERFORM, 3:MASTER FX
     int stageSubTab_ = 0;        // 0:MIX, 1:DRUM
