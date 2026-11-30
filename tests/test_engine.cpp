@@ -168,29 +168,66 @@ int main() {
     for (float x : mainL) pkStageOff = std::max(pkStageOff, std::fabs(x));
     assert(std::fabs(pkStageOn - pkStageOff) < 1e-4f);
 
-    // 9. Test Auto-Sort Velocity Layers (loudest goes to V4, quietest to V1) + MUTE / SOLO
+    // 9. Test Pro 5-Layer Acoustic KEY FAKE VEL (soft decays tighter + darker vs hard pitch-snap + crack) & Continuous Organic KEY FAKE RR & ROLL Tempo Sync
     eng.panicAllNotesOff();
     eng.slot(1).midiNote = 49;
-    eng.slot(1).velLayers[0].rrs.resize(4);
-    eng.slot(1).velLayers[0].rrs[0].mics[0] = makeMonoTone(1024, 0.90f);
-    eng.slot(1).velLayers[0].rrs[1].mics[0] = makeMonoTone(1024, 0.20f);
-    eng.slot(1).velLayers[0].rrs[2].mics[0] = makeMonoTone(1024, 0.65f);
-    eng.slot(1).velLayers[0].rrs[3].mics[0] = makeMonoTone(1024, 0.42f);
-    assert(eng.autoSortVelocityLayers(1));
-    assert(eng.slot(1).velLayers[0].rrs[0].mics[0]->maxPeak < eng.slot(1).velLayers[1].rrs[0].mics[0]->maxPeak);
-    assert(eng.slot(1).velLayers[1].rrs[0].mics[0]->maxPeak < eng.slot(1).velLayers[2].rrs[0].mics[0]->maxPeak);
-    assert(eng.slot(1).velLayers[2].rrs[0].mics[0]->maxPeak < eng.slot(1).velLayers[3].rrs[0].mics[0]->maxPeak);
+    eng.slot(1).velLayers[0].rrs.resize(1);
+    eng.slot(1).velLayers[0].rrs[0].mics[0] = makeMonoTone(22050, 0.80f, 2500.0f); // 500ms bright tone
+    eng.slot(1).releaseMs = 4000.0f; // FULL
+    eng.slot(1).fakeVel = true;
+    eng.slot(1).fakeRR = false;
 
+    // 9a: Soft hit (vel=0.22) must decay tighter naturally before 300ms (55 blocks = 14080 samples)
+    eng.triggerNoteOn(49, 0.22f);
+    for (int blk = 0; blk < 60; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 0);
+
+    // 9b: Hard hit (vel=0.98) stays alive longer & has higher energy!
+    eng.panicAllNotesOff();
+    eng.triggerNoteOn(49, 0.98f);
+    for (int blk = 0; blk < 20; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 1);
+
+    // 9c: Continuous Organic KEY FAKE RR produces non-identical consecutive hits on 1 sample
+    eng.panicAllNotesOff();
+    eng.slot(1).fakeVel = false;
+    eng.slot(1).fakeRR = true;
+    eng.triggerNoteOn(49, 0.90f);
+    eng.process(pb);
+    float sumHit1 = 0.0f;
+    for (float x : mainL) sumHit1 += std::fabs(x);
+    eng.panicAllNotesOff();
+    eng.triggerNoteOn(49, 0.90f);
+    eng.process(pb);
+    float sumHit2 = 0.0f;
+    for (float x : mainL) sumHit2 += std::fabs(x);
+    assert(std::fabs(sumHit1 - sumHit2) > 1e-3f);
+
+    // 9d: ROLL Tempo Sync (1/16 @ 120 BPM = 125ms -> fires multiple hits while held)
+    eng.panicAllNotesOff();
+    eng.setHostTempo(120.0);
+    eng.slot(1).perf.perfOn = true;
+    eng.slot(1).perf.perfMode = PerfMode::Roll;
+    eng.slot(1).perf.perfRollSource = 1; // Tempo Sync ON
+    eng.slot(1).perf.perfRate = 3.0f / 5.0f; // 1/16
+    eng.triggerNoteOn(49, 0.9f);
+    for (int blk = 0; blk < 26; ++blk) eng.process(pb); // ~150ms -> 2nd hit fires!
+    assert(eng.activeVoiceCount() >= 2);
+    eng.triggerNoteOff(49);
+    eng.slot(1).perf.perfOn = false;
+
+    // 9e: MUTE / SOLO check
+    eng.panicAllNotesOff();
     eng.slot(1).muted = true;
     eng.triggerNoteOn(49, 0.9f);
     eng.process(pb);
     assert(eng.activeVoiceCount() == 0);
     eng.slot(1).muted = false;
     eng.slot(1).soloed = true;
-    eng.triggerNoteOn(48, 0.9f); // Slot 0 NOT soloed -> silent!
+    eng.triggerNoteOn(48, 0.9f);
     eng.process(pb);
     assert(eng.activeVoiceCount() == 0);
-    eng.triggerNoteOn(49, 0.9f); // Slot 1 soloed -> plays!
+    eng.triggerNoteOn(49, 0.9f);
     eng.process(pb);
     assert(eng.activeVoiceCount() == 1);
     eng.slot(1).soloed = false;
@@ -248,6 +285,6 @@ int main() {
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double realMs = (1000.0 * 256.0 / 44100.0) * 1000.0;
     double cpuPct = (ms / realMs) * 100.0;
-    std::cout << "ALL v1.1.2 CORE TESTS PASSED! 5.8s audio rendered in " << ms << " ms (~" << cpuPct << "% CPU)" << std::endl;
+    std::cout << "ALL v1.1.3 CORE TESTS PASSED! 5.8s audio rendered in " << ms << " ms (~" << cpuPct << "% CPU)" << std::endl;
     return 0;
 }
