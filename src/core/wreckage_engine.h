@@ -263,6 +263,9 @@ struct Voice {
     double fadeInFrames = 0.0;
     double fadeOutFrames = 0.0;
     double pitchRatio = 1.0;
+    float  pitchSnapCents = 0.0f;
+    float  pitchSnapDecay = 0.996f;
+    float  velSpaceSend = 1.0f;
 
     // Transient-safe pitch-preserving BPM-Sync Loop state
     int    syncNumSlices = 8;
@@ -291,6 +294,8 @@ struct Voice {
     Biquad rrShelfL, rrShelfR;
     Biquad velLpfL, velLpfR;
     Biquad velCrackL, velCrackR;
+    Biquad velThinL, velThinR;
+    bool useVelThin = false;
     Biquad stageLpfL, stageLpfR;
     Biquad toneLowL, toneLowR, toneHiL, toneHiR;
     bool useFormant = false;
@@ -638,12 +643,8 @@ public:
         auto& s = slot(slotIdx);
         bool firstLoad = !s.hasAnySample();
 
-        int vl = 0;
-        if (meta.hasExplicitVel) {
-            vl = std::clamp(meta.velocityIndex, 0, kMaxVelLayers - 1);
-        } else if (preferredVelLayer >= 0) {
-            vl = std::clamp(preferredVelLayer, 0, kMaxVelLayers - 1);
-        }
+        (void)preferredVelLayer;
+        int vl = 0; // Single-Velocity + 9 Round Robin workflow
 
         auto& rrs = s.velLayers[vl].rrs;
         int targetIdx = -1;
@@ -673,6 +674,7 @@ public:
         if (firstLoad) {
             s.stageX = 0.0f;
             s.stageY = 0.0f;
+            s.fakeVel = true; // Pro 5-Layer Acoustic Fake Velocity ON by default
             if (meta.isLoopSample) {
                 s.loopMode = LoopMode::BpmSync;
                 float bars = meta.detectedBars;
@@ -1100,6 +1102,20 @@ public:
             }
             pos = endObj + 2;
         }
+        // Flatten any legacy multi-velocity layers (v1.1.1/v1.1.2) cleanly into single layer (velLayers[0], max 9 RRs)
+        for (int i = 0; i < kTotalSlots; ++i) {
+            auto& sl = slots_[i];
+            auto& baseRRs = sl.velLayers[0].rrs;
+            for (int vl = 1; vl < kMaxVelLayers; ++vl) {
+                for (auto& it : sl.velLayers[vl].rrs) {
+                    if (it.realMicCount() > 0 && static_cast<int>(baseRRs.size()) < kMaxRoundRobins) {
+                        baseRRs.push_back(std::move(it));
+                    }
+                }
+                sl.velLayers[vl].rrs.clear();
+                sl.velLayers[vl].rrState.reset();
+            }
+        }
         recalcRamBytesLocked();
         return true;
     }
@@ -1190,15 +1206,15 @@ public:
             const double regionLen = std::max(8.0, v.endFrame - v.startFrame);
             const float depth = stageActive ? std::clamp(v.stageDepth, 0.0f, 1.0f) : 0.0f;
             const float closeDryScale = 1.0f - depth * 0.62f;
-            const float roomDepthSend = stageActive ? (0.35f + depth * 1.15f) : 0.55f;
-            const float hallDepthSend = stageActive ? (0.20f + depth * 1.85f) : 0.45f;
+            const float roomDepthSend = (stageActive ? (0.35f + depth * 1.15f) : 0.55f) * v.velSpaceSend;
+            const float hallDepthSend = (stageActive ? (0.20f + depth * 1.85f) : 0.45f) * v.velSpaceSend;
             const bool needRoomSend = !v.hasRealRoom && v.synthRoom && runRoom;
             const bool needHallSend = !v.hasRealHall && v.synthHall && runHall;
             const bool needSubSend  = !v.hasRealSub  && v.synthSub  && runSub;
             const bool needRealRoom = v.hasRealRoom && runRoom;
             const bool needRealHall = v.hasRealHall && runHall;
             const bool needRealSub  = v.hasRealSub  && runSub;
-            const bool hasExtraDsp  = v.useToneEq || v.useFormant || v.useRrShelf || v.useVelLpf || v.useVelCrack || (v.velDrive > 0.01f) || (stageActive && v.useStageLpf);
+            const bool hasExtraDsp  = v.useToneEq || v.useFormant || v.useRrShelf || v.useVelLpf || v.useVelThin || v.useVelCrack || (v.velDrive > 0.01f) || (stageActive && v.useStageLpf);
             const float panL = stageActive ? v.panL : 0.70710678f;
             const float panR = stageActive ? v.panR : 0.70710678f;
 
@@ -1303,6 +1319,7 @@ public:
                         if (v.useFormant)  sL = v.formantL.process(sL);
                         if (v.useRrShelf)  sL = v.rrShelfL.process(sL);
                         if (v.useVelLpf)   sL = v.velLpfL.process(sL);
+                        if (v.useVelThin)  sL = v.velThinL.process(sL);
                         if (v.useVelCrack) sL = v.velCrackL.process(sL);
                         if (v.velDrive > 0.01f) {
                             float d = 1.0f + v.velDrive * 1.8f;
@@ -1326,6 +1343,10 @@ public:
                         if (v.useVelLpf) {
                             sL = v.velLpfL.process(sL);
                             sR = v.velLpfR.process(sR);
+                        }
+                        if (v.useVelThin) {
+                            sL = v.velThinL.process(sL);
+                            sR = v.velThinR.process(sR);
                         }
                         if (v.useVelCrack) {
                             sL = v.velCrackL.process(sL);
@@ -1381,7 +1402,12 @@ public:
                     ssL[n] += stagedL; ssR[n] += stagedR;
                 }
 
-                v.playPos += v.pitchRatio;
+                if (v.pitchSnapCents > 0.05f) {
+                    v.playPos += v.pitchRatio * (1.0 + static_cast<double>(v.pitchSnapCents) * 0.00057762);
+                    v.pitchSnapCents *= v.pitchSnapDecay;
+                } else {
+                    v.playPos += v.pitchRatio;
+                }
                 v.elapsedHostSamples += 1.0;
             }
             if (v.active) ++remainingActive;
@@ -1465,13 +1491,8 @@ private:
 
     float shapeSlotVelocity(const SlotConfig& s, float rawVel01) const {
         float v = rawVel01;
-        if (!s.perf.useMidiVel) {
-            v = (s.perf.ccNumber == 11) ? params_.midiExpression : params_.midiModWheel;
-            v = std::clamp(v, 0.02f, 1.0f);
-        } else {
-            if (params_.velCurve == VelocityCurve::Soft) v = std::pow(v, 0.65f);
-            else if (params_.velCurve == VelocityCurve::Hard) v = std::pow(v, 1.55f);
-        }
+        if (params_.velCurve == VelocityCurve::Soft) v = std::pow(v, 0.65f);
+        else if (params_.velCurve == VelocityCurve::Hard) v = std::pow(v, 1.55f);
         // Apply per-key Visual Velocity Curve (Min / Max / Bend)
         float expPow = std::pow(2.5f, std::clamp(s.perf.velCurveBend, -1.0f, 1.0f));
         float curved = std::pow(std::clamp(v, 0.001f, 1.0f), expPow);
@@ -1555,12 +1576,8 @@ private:
         }
 
         if (pf.perfMode == PerfMode::Roll) {
-            float rollVel = effVel;
-            if (pf.perfRollSource == 1) rollVel = std::clamp(params_.midiModWheel, 0.05f, 1.0f);
-            else if (pf.perfRollSource == 2) rollVel = std::clamp(params_.midiExpression, 0.05f, 1.0f);
-            fireSlotHitLocked(sIdx, midiNote, applyHumanizeVel(rollVel, pf.randVel));
+            fireSlotHitLocked(sIdx, midiNote, applyHumanizeVel(effVel, pf.randVel));
 
-            // Register held roll state
             HeldPerfState* slotHp = nullptr;
             for (auto& hp : heldPerfs_) {
                 if (hp.active && hp.slotIdx == sIdx && hp.midiNote == midiNote) { slotHp = &hp; break; }
@@ -1569,13 +1586,16 @@ private:
                 for (auto& hp : heldPerfs_) if (!hp.active) { slotHp = &hp; break; }
             }
             if (slotHp) {
-                double intervalMs = 35.0 + (1.0 - std::clamp(pf.perfRate, 0.0f, 1.0f)) * 165.0; // 35..200ms
+                bool rollSync = (pf.perfRollSource != 0);
+                double stepSamp = rollSync
+                    ? std::max(static_cast<double>(sr_) * 0.028, repeatRateIdxToBeatFraction(pf.perfRate) * beatSamp)
+                    : ((35.0 + (1.0 - std::clamp(pf.perfRate, 0.0f, 1.0f)) * 165.0) * 0.001 * sr_);
                 slotHp->active = true;
                 slotHp->slotIdx = sIdx;
                 slotHp->midiNote = midiNote;
                 slotHp->baseVel = effVel;
                 slotHp->stepCount = 1;
-                slotHp->samplesUntilNext = intervalMs * 0.001 * sr_;
+                slotHp->samplesUntilNext = stepSamp;
             }
             return;
         }
@@ -1651,13 +1671,13 @@ private:
                 if (!pf.perfOn) { hp.active = false; continue; }
 
                 if (pf.perfMode == PerfMode::Roll) {
-                    float rollVel = hp.baseVel;
-                    if (pf.perfRollSource == 1) rollVel = std::clamp(params_.midiModWheel, 0.05f, 1.0f);
-                    else if (pf.perfRollSource == 2) rollVel = std::clamp(params_.midiExpression, 0.05f, 1.0f);
-                    fireSlotHitLocked(hp.slotIdx, hp.midiNote, applyHumanizeVel(rollVel, pf.randVel));
-                    double intervalMs = 35.0 + (1.0 - std::clamp(pf.perfRate, 0.0f, 1.0f)) * 165.0;
-                    double jitter = (nextRand01() - 0.5) * pf.randTime * 10.0;
-                    hp.samplesUntilNext = std::max(static_cast<double>(sr_) * 0.025, (intervalMs + jitter) * 0.001 * sr_);
+                    fireSlotHitLocked(hp.slotIdx, hp.midiNote, applyHumanizeVel(hp.baseVel, pf.randVel));
+                    bool rollSync = (pf.perfRollSource != 0);
+                    double baseSamp = rollSync
+                        ? std::max(static_cast<double>(sr_) * 0.028, repeatRateIdxToBeatFraction(pf.perfRate) * beatSamp)
+                        : ((35.0 + (1.0 - std::clamp(pf.perfRate, 0.0f, 1.0f)) * 165.0) * 0.001 * sr_);
+                    double jitterSamp = (nextRand01() - 0.5) * pf.randTime * 10.0 * 0.001 * sr_;
+                    hp.samplesUntilNext = std::max(static_cast<double>(sr_) * 0.025, baseSamp + jitterSamp);
                     ++hp.stepCount;
                 } else if (pf.perfMode == PerfMode::Repeat && pf.perfRepeatLoop) {
                     static constexpr int kRepLens[6] = { 2, 3, 4, 6, 8, 16 };
@@ -1778,19 +1798,7 @@ private:
             }
         }
 
-        int vel127 = std::clamp(static_cast<int>(std::round(vel01 * 127.0f)), 1, 127);
-        int xfadeNeighbor = -1;
-        float xfadeWeight = 0.0f;
-        int vlIdx = selectVelocityLayer(s, vel127, &xfadeNeighbor, &xfadeWeight);
-
-        if (xfadeNeighbor >= 0 && xfadeWeight > 0.02f) {
-            float gMain = std::sqrt(1.0f - xfadeWeight);
-            float gNbr  = std::sqrt(xfadeWeight);
-            spawnVoice(slotIdx, midiNote, vel01, vlIdx, gMain, false);
-            spawnVoice(slotIdx, midiNote, vel01, xfadeNeighbor, gNbr, true);
-        } else {
-            spawnVoice(slotIdx, midiNote, vel01, vlIdx, 1.0f, false);
-        }
+        spawnVoice(slotIdx, midiNote, vel01, 0, 1.0f, false);
     }
 
     void spawnVoice(int slotIdx, int midiNote, float vel, int vlIdx, float layerMixGain, bool isXfadeSecondary) {
@@ -1841,8 +1849,8 @@ private:
         }
         if (!target) return;
 
-        // Noticeable Musical Fake RR & Fake Vel strength
-        float rrStrength  = (s.fakeRR && s.loopMode == LoopMode::Off) ? ((useNumRRs <= 2) ? 1.0f : 0.38f) : 0.0f;
+        // Continuous Organic 1,000-RR Fake RR + Pro 5-Layer Acoustic Fake Velocity
+        float rrStrength  = (s.fakeRR && s.loopMode == LoopMode::Off) ? ((useNumRRs <= 2) ? 1.0f : 0.62f) : 0.0f;
         float velStrength = s.fakeVel ? 1.0f : 0.0f;
         bool enableFakeMics = params_.globalFakeMic;
 
@@ -1885,19 +1893,33 @@ private:
         v.fadeInFrames  = std::clamp(static_cast<double>(mm.fadeInNorm), 0.0, 0.5) * regLen;
         v.fadeOutFrames = std::clamp(static_cast<double>(mm.fadeOutNorm), 0.0, 0.5) * regLen;
 
-        // 8-Step Left/Right Hand Acoustic Fake RR Modeling
-        static constexpr float kStartMs[8]    = { 0.0f, 0.8f, 1.6f, 0.3f, 1.2f, 2.0f, 0.6f, 1.4f };
-        static constexpr float kFormantHz[8]  = { 340.0f, 680.0f, 480.0f, 950.0f, 390.0f, 780.0f, 560.0f, 1150.0f };
-        static constexpr float kFormantDb[8]  = { 2.8f, -2.6f, 2.2f, -2.4f, -2.8f, 2.5f, -2.0f, 2.4f };
-        static constexpr float kShelfDb[8]    = { 2.8f, -2.6f, 1.8f, -2.2f, -3.0f, 2.4f, -1.6f, 2.6f };
-        static constexpr float kPitchCents[8] = { 0.0f, 14.0f, -16.0f, 11.0f, -19.0f, 17.0f, -12.0f, 21.0f };
-        static constexpr float kPanNudge[8]   = { -0.045f, 0.045f, -0.035f, 0.040f, -0.040f, 0.035f, -0.030f, 0.045f };
-        static constexpr float kGainNudge[8]  = { 1.0f, 0.93f, 1.06f, 0.95f, 1.04f, 0.92f, 1.05f, 0.96f };
+        // Continuous Organic Left/Right Hand Fake RR (non-repeating micro-variations -> 1,000+ RR feel!)
+        int handSign = ((s.fakeRRStep & 1) == 0) ? 1 : -1;
+        if (!isXfadeSecondary) ++s.fakeRRStep;
 
-        int step = s.fakeRRStep;
-        if (!isXfadeSecondary) s.fakeRRStep = (s.fakeRRStep + 1) & 7;
+        float rrPitchCents = 0.0f;
+        float rrFormantHz  = 600.0f;
+        float rrFormantDb  = 0.0f;
+        float rrShelfDb    = 0.0f;
+        float rrPanNudge   = 0.0f;
+        float rrMicroGain  = 1.0f;
+        float rrStartMs    = 0.0f;
+        if (rrStrength > 0.01f) {
+            float r1 = nextRand01(); // 0..1
+            float r2 = nextRand01();
+            float r3 = nextRand01();
+            float r4 = nextRand01();
+            float r5 = nextRand01();
+            rrPitchCents = static_cast<float>(handSign) * (4.0f + r1 * 14.0f) * rrStrength; // +/- 4..18 cents
+            rrFormantHz  = 320.0f + r2 * 930.0f;                                            // 320..1250 Hz
+            rrFormantDb  = static_cast<float>(handSign) * (1.2f + r3 * 2.0f) * rrStrength;  // +/- 1.2..3.2 dB
+            rrShelfDb    = static_cast<float>(-handSign) * (1.0f + r4 * 2.2f) * rrStrength; // +/- 1.0..3.2 dB
+            rrPanNudge   = static_cast<float>(handSign) * (0.018f + r5 * 0.028f) * rrStrength;
+            rrMicroGain  = 1.0f + ((r3 - 0.5f) * 0.16f) * rrStrength;                       // +/- ~0.8 dB
+            rrStartMs    = r5 * 1.4f * rrStrength;                                          // 0..1.4 ms
+        }
 
-        float effStageX = std::clamp(s.stageX + ((rrStrength > 0.01f) ? (kPanNudge[step] * rrStrength) : 0.0f), -1.0f, 1.0f);
+        float effStageX = std::clamp(s.stageX + rrPanNudge, -1.0f, 1.0f);
         if (std::fabs(effStageX) < 0.005f) {
             v.panL = 0.70710678f;
             v.panR = 0.70710678f;
@@ -1923,23 +1945,32 @@ private:
             v.toneLowL.reset(); v.toneLowR.reset(); v.toneHiL.reset(); v.toneHiR.reset();
         }
 
-        // Pitch: User Pitch + Fake RR Cents + Subtle Fake Velocity Pitch-Drop on soft hits
+        // Pitch: User Pitch + Organic Fake RR Drift + Soft-Hit Pitch Drop + Hard-Hit 20ms Pitch-Snap!
         double sampleRateRatio = static_cast<double>(prim->sampleRate) / static_cast<double>(sr_);
-        double centsOffset = (rrStrength > 0.01f) ? (kPitchCents[step] * rrStrength) : 0.0;
-        if (velStrength > 0.01f && vel < 0.50f) {
-            centsOffset -= (1.0 - (vel / 0.50)) * 22.0 * velStrength;
+        double centsOffset = static_cast<double>(rrPitchCents);
+        if (velStrength > 0.01f && vel < 0.52f) {
+            centsOffset -= (1.0 - (vel / 0.52)) * 22.0 * velStrength;
         }
         double totalSemi = static_cast<double>(s.pitchSemitones) + centsOffset / 100.0;
         v.pitchRatio = (std::fabs(totalSemi) < 1e-4) ? sampleRateRatio : (sampleRateRatio * std::pow(2.0, totalSemi / 12.0));
-        v.unitPitch = (std::fabs(v.pitchRatio - 1.0) < 1e-6);
+
+        // Layer 2 of Pro Fake Vel: Hard-Hit Acoustic Drumhead Pitch-Snap (decays over ~20ms)
+        if (velStrength > 0.05f && vel > 0.72f && s.loopMode == LoopMode::Off) {
+            v.pitchSnapCents = ((vel - 0.72f) / 0.28f) * 28.0f * velStrength;
+            v.pitchSnapDecay = fastExp(-1.0f / std::max(8.0f, sr_ * 0.008f)); // ~20ms to fade out
+        } else {
+            v.pitchSnapCents = 0.0f;
+            v.pitchSnapDecay = 0.996f;
+        }
+        v.unitPitch = (std::fabs(v.pitchRatio - 1.0) < 1e-6) && (v.pitchSnapCents <= 0.05f);
 
         double rrStartOffset = (rrStrength > 0.01f && !s.reverse && s.loopMode == LoopMode::Off)
-            ? (kStartMs[step] * rrStrength * 0.001 * prim->sampleRate) : 0.0;
+            ? (static_cast<double>(rrStartMs) * 0.001 * prim->sampleRate) : 0.0;
         v.playPos = std::min(v.endFrame - 4.0, v.startFrame + rrStartOffset);
 
         // Initialize BPM-Sync Loop state
         v.syncXfade = 1.0f;
-        v.syncXfadeInc = 1.0f / std::max(16.0f, sr_ * 0.005f); // 5ms seamless crossfade
+        v.syncXfadeInc = 1.0f / std::max(16.0f, sr_ * 0.005f);
         v.syncPrevPlayPos = v.playPos;
         if (s.loopMode == LoopMode::BpmSync) {
             float bars = syncBarIndexToBars(s.syncBarIdx);
@@ -1957,57 +1988,73 @@ private:
         v.useFormant = (rrStrength > 0.05f);
         v.useRrShelf = (rrStrength > 0.05f);
         if (v.useFormant) {
-            v.formantL.setPeaking(sr_, kFormantHz[step], 1.15f, kFormantDb[step] * rrStrength);
-            v.formantR.setPeaking(sr_, kFormantHz[step], 1.15f, kFormantDb[step] * rrStrength);
+            v.formantL.setPeaking(sr_, rrFormantHz, 1.15f, rrFormantDb);
+            v.formantR.setPeaking(sr_, rrFormantHz, 1.15f, rrFormantDb);
             v.formantL.reset(); v.formantR.reset();
-            v.rrShelfL.setHighShelf(sr_, 3800.0f, kShelfDb[step] * rrStrength);
-            v.rrShelfR.setHighShelf(sr_, 3800.0f, kShelfDb[step] * rrStrength);
+            v.rrShelfL.setHighShelf(sr_, 3800.0f, rrShelfDb);
+            v.rrShelfR.setHighShelf(sr_, 3800.0f, rrShelfDb);
             v.rrShelfL.reset(); v.rrShelfR.reset();
         }
 
         float velGain = std::pow(vel, 1.35f);
-        float rrMicroGain = (rrStrength > 0.01f) ? (1.0f + (kGainNudge[step] - 1.0f) * rrStrength) : 1.0f;
         v.baseGain = velGain * s.gain * mm.normGain * rrMicroGain * borrowGainMatch * layerMixGain;
 
-        // Attack + noticeable Fake Velocity Soft-Attack shaping (+8..22 ms on soft hits)
-        float extraAttackMs = (velStrength > 0.01f && vel < 0.70f)
-            ? (std::pow(1.0f - (vel / 0.70f), 1.4f) * 22.0f * velStrength) : 0.0f;
+        // Layer 3 of Pro Fake Vel: Velocity-to-Room/Hall Send (soft = intimate dry, hard = exciting room!)
+        v.velSpaceSend = (velStrength > 0.05f) ? (0.35f + 0.85f * std::pow(vel, 1.2f)) : 1.0f;
+
+        // Layer 4 of Pro Fake Vel: Soft-Attack shaping (+0..24 ms on soft hits)
+        float extraAttackMs = (velStrength > 0.01f && vel < 0.72f && s.loopMode == LoopMode::Off)
+            ? (std::pow(1.0f - (vel / 0.72f), 1.45f) * 24.0f * velStrength) : 0.0f;
         float totalAttackMs = std::max(0.2f, s.attackMs + extraAttackMs);
         double attSamples = sr_ * totalAttackMs * 0.001;
         v.attackInc = (attSamples <= 1.0) ? 1.0f : static_cast<float>(1.0 / attSamples);
 
-        // FIXED Responsive Percussion Decay Envelope:
-        // >= 3500 ms = FULL (never cuts sample early)
-        // < 3500 ms = starts exponential decay IMMEDIATELY after attack, reaching -60 dB in releaseMs!
-        if (s.releaseMs >= 3500.0f || s.loopMode != LoopMode::Off) {
+        // Layer 1 of Pro Fake Vel: Velocity-to-Decay (soft hits naturally decay tighter!)
+        float effectiveReleaseMs = s.releaseMs;
+        if (velStrength > 0.05f && vel < 0.68f && s.loopMode == LoopMode::Off) {
+            float uVel = std::clamp(vel / 0.68f, 0.0f, 1.0f);
+            float softCapMs = 110.0f + std::pow(uVel, 1.6f) * 1450.0f; // 110ms (very soft) .. 1560ms (medium)
+            if (effectiveReleaseMs >= 3500.0f) {
+                effectiveReleaseMs = softCapMs;
+            } else {
+                effectiveReleaseMs = std::min(effectiveReleaseMs, softCapMs);
+            }
+        }
+
+        if (effectiveReleaseMs >= 3500.0f || s.loopMode != LoopMode::Off) {
             v.releaseStartFrame = 1e12;
             v.releaseMul = 0.9999f;
         } else {
-            double relSamples = std::max(32.0, static_cast<double>(sr_) * std::max(15.0f, s.releaseMs) * 0.001);
+            double relSamples = std::max(32.0, static_cast<double>(sr_) * std::max(15.0f, effectiveReleaseMs) * 0.001);
             v.releaseMul = fastExp(-6.907755f / static_cast<float>(relSamples));
             v.releaseStartFrame = attSamples;
         }
         v.envVal = (attSamples <= 1.0) ? 1.0f : 0.0f;
 
-        // Acoustic Dynamic Fake Velocity Modeling:
-        // Soft hits: deep LPF 850 Hz .. 4200 Hz (unmistakably softer & darker!)
-        // Hard hits: +3.5 dB stick crack @ 4.2 kHz + warm punch saturation!
+        // Layer 5 of Pro Fake Vel: Deep Soft LPF + Low-Mid Thinning + Hard Stick Crack & Sizzle
         v.useVelLpf = (velStrength > 0.05f && vel < 0.85f);
         if (v.useVelLpf) {
             float u = std::clamp(vel / 0.85f, 0.0f, 1.0f);
-            float cutoff = 850.0f * std::pow(20.0f, u * u); // 850 Hz (vel 0) .. 17 kHz (vel 0.85)
-            v.velLpfL.setLowPass(sr_, cutoff, 0.75f);
-            v.velLpfR.setLowPass(sr_, cutoff, 0.75f);
+            float cutoff = 750.0f * std::pow(22.0f, u * u); // 750 Hz .. 16.5 kHz
+            v.velLpfL.setLowPass(sr_, cutoff, 0.74f);
+            v.velLpfR.setLowPass(sr_, cutoff, 0.74f);
             v.velLpfL.reset(); v.velLpfR.reset();
         }
-        v.useVelCrack = (velStrength > 0.05f && vel > 0.72f);
+        v.useVelThin = (velStrength > 0.05f && vel < 0.55f);
+        if (v.useVelThin) {
+            float thinDb = -(1.0f - (vel / 0.55f)) * 2.8f * velStrength;
+            v.velThinL.setPeaking(sr_, 120.0f, 0.85f, thinDb);
+            v.velThinR.setPeaking(sr_, 120.0f, 0.85f, thinDb);
+            v.velThinL.reset(); v.velThinR.reset();
+        }
+        v.useVelCrack = (velStrength > 0.05f && vel > 0.70f);
         if (v.useVelCrack) {
-            float crackDb = ((vel - 0.72f) / 0.28f) * 3.8f * velStrength;
-            v.velCrackL.setPeaking(sr_, 4200.0f, 1.0f, crackDb);
-            v.velCrackR.setPeaking(sr_, 4200.0f, 1.0f, crackDb);
+            float crackDb = ((vel - 0.70f) / 0.30f) * 4.2f * velStrength;
+            v.velCrackL.setPeaking(sr_, 4200.0f, 0.95f, crackDb);
+            v.velCrackR.setPeaking(sr_, 4200.0f, 0.95f, crackDb);
             v.velCrackL.reset(); v.velCrackR.reset();
         }
-        v.velDrive = (vel > 0.72f) ? (((vel - 0.72f) / 0.28f) * 1.15f * velStrength) : 0.0f;
+        v.velDrive = (vel > 0.70f) ? (((vel - 0.70f) / 0.30f) * 1.25f * velStrength) : 0.0f;
 
         v.hasRealRoom = mm.hasMic(MicBus::Room) && (mm.mics[1] != prim);
         v.hasRealHall = mm.hasMic(MicBus::Hall) && (mm.mics[2] != prim);
