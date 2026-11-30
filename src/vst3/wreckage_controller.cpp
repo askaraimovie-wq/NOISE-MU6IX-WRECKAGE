@@ -268,7 +268,7 @@ tresult PLUGIN_API WreckageController::setComponentState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer s(state, kLittleEndian);
     int32 ver = 0;
-    if (!s.readInt32(ver) || (ver < 6 || ver > 10)) return kResultFalse;
+    if (!s.readInt32(ver) || (ver < 6 || ver > 11)) return kResultFalse;
 
     float f = 0.0f; int8 b = 0; int32 iv = 0;
     for (int i = 0; i < 4; ++i) {
@@ -389,11 +389,12 @@ tresult PLUGIN_API WreckageController::notify(IMessage* message) {
         m.fakeVel = (fv != 0);
 
         int64 rv = 0, mu = 0, so = 0, lm = 0, sb = 1, sr = 1, vx = 0;
-        double gn = 0.75, pn = 0.50, tl = 0.50, th = 0.50, an = 0.0, rn = 1.0;
+        double gn = 0.75, pn = 0.50, tl = 0.50, th = 0.50, an = 0.0, dn = 1.0, rn = 1.0;
+        int64 cg = 0;
         if (attrs->getInt("reverse", rv) == kResultOk) m.reverse = (rv != 0);
         if (attrs->getInt("muted", mu) == kResultOk) m.muted = (mu != 0);
         if (attrs->getInt("soloed", so) == kResultOk) m.soloed = (so != 0);
-        if (attrs->getInt("loopMode", lm) == kResultOk) m.loopMode = static_cast<LoopMode>(std::clamp<int>(static_cast<int>(lm), 0, 2));
+        if (attrs->getInt("loopMode", lm) == kResultOk) m.loopMode = static_cast<LoopMode>(std::clamp<int>(static_cast<int>(lm), 0, 3));
         if (attrs->getInt("syncBarIdx", sb) == kResultOk) m.syncBarIdx = std::clamp<int>(static_cast<int>(sb), 0, 4);
         if (attrs->getInt("syncRateIdx", sr) == kResultOk) m.syncRateIdx = std::clamp<int>(static_cast<int>(sr), 0, 2);
         if (attrs->getInt("velXfade", vx) == kResultOk) m.velXfade = (vx != 0);
@@ -402,7 +403,9 @@ tresult PLUGIN_API WreckageController::notify(IMessage* message) {
         if (attrs->getFloat("toneLowNorm", tl) == kResultOk) m.toneLow = static_cast<float>(tl);
         if (attrs->getFloat("toneHighNorm", th) == kResultOk) m.toneHigh = static_cast<float>(th);
         if (attrs->getFloat("attackNorm", an) == kResultOk) m.attack = static_cast<float>(an);
+        if (attrs->getFloat("decayNorm", dn) == kResultOk) m.decay = static_cast<float>(dn);
         if (attrs->getFloat("releaseNorm", rn) == kResultOk) m.release = static_cast<float>(rn);
+        if (attrs->getInt("chokeGroup", cg) == kResultOk) m.chokeGroup = std::clamp<int>(static_cast<int>(cg), 0, 4);
         m.activeVelLayers = std::clamp(static_cast<int>(avl), 1, kMaxVelLayers);
         m.hasCustomColor = (col != 0);
         m.keyColor = static_cast<uint32_t>(col);
@@ -790,7 +793,8 @@ void WreckageController::uiSetSlotProp(int slotIdx, int prop, int ival, double f
     if (prop == 0) m.gainNorm = static_cast<float>(fval);
     else if (prop == 1) m.pitch = static_cast<float>(fval);
     else if (prop == 2) m.attack = static_cast<float>(fval);
-    else if (prop == 3) m.release = static_cast<float>(fval);
+    else if (prop == 3) m.decay = static_cast<float>(fval);
+    else if (prop == 4) m.release = static_cast<float>(fval);
     else if (prop == 7) m.reverse = (ival != 0);
     else if (prop == 10) m.toneLow = static_cast<float>(fval);
     else if (prop == 11) m.toneHigh = static_cast<float>(fval);
@@ -798,10 +802,11 @@ void WreckageController::uiSetSlotProp(int slotIdx, int prop, int ival, double f
     else if (prop == 13) m.fakeVel = (ival != 0);
     else if (prop == 14) m.muted = (ival != 0);
     else if (prop == 15) m.soloed = (ival != 0);
-    else if (prop == 16) m.loopMode = static_cast<LoopMode>(std::clamp(ival, 0, 2));
+    else if (prop == 16) m.loopMode = static_cast<LoopMode>(std::clamp(ival, 0, 3));
     else if (prop == 17) m.syncBarIdx = std::clamp(ival, 0, 4);
     else if (prop == 18) m.syncRateIdx = std::clamp(ival, 0, 2);
     else if (prop == 19) m.velXfade = (ival != 0);
+    else if (prop == 20) m.chokeGroup = std::clamp(ival, 0, 4);
 
     if (auto* msg = allocateMessage()) {
         msg->setMessageID("SetSlotProp");

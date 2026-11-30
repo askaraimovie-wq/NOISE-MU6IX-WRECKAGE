@@ -34,7 +34,9 @@ struct UiSlotMirror {
     float toneLow = 0.5f;
     float toneHigh = 0.5f;
     float attack = 0.0f;
+    float decay = 1.0f;
     float release = 1.0f;
+    int chokeGroup = 0;
     float stageX = 0.0f;
     float stageY = 0.0f;
     bool fakeRR = false;

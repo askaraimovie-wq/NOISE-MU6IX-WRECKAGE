@@ -261,7 +261,7 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer s(state, kLittleEndian);
     int32 ver = 0;
-    if (!s.readInt32(ver) || (ver < 6 || ver > 10)) return kResultFalse;
+    if (!s.readInt32(ver) || (ver < 6 || ver > 11)) return kResultFalse;
 
     auto& p = engine_.params();
     auto& fx = p.fx;
@@ -329,7 +329,15 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
                 s.readFloat(sl.toneLowDb);
                 s.readFloat(sl.toneHighDb);
                 s.readFloat(sl.attackMs);
-                s.readFloat(sl.releaseMs);
+                if (ver >= 11) {
+                    s.readFloat(sl.decayMs);
+                    s.readFloat(sl.releaseMs);
+                    int32 cg11 = 0; s.readInt32(cg11); sl.chokeGroup = std::clamp<int>(cg11, 0, 4);
+                } else {
+                    s.readFloat(sl.decayMs);
+                    sl.releaseMs = 4000.0f;
+                    sl.chokeGroup = 0;
+                }
                 s.readInt8(fr); sl.fakeRR = (fr != 0);
                 s.readInt8(fv); sl.fakeVel = (fv != 0);
                 if (ver < 10) {
@@ -343,7 +351,7 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
                     int32 lm = 0, sb = 1, sr = 1, vs0 = 36, vs1 = 72, vs2 = 104;
                     s.readInt8(mu); sl.muted = (mu != 0);
                     s.readInt8(so); sl.soloed = (so != 0);
-                    s.readInt32(lm); sl.loopMode = static_cast<LoopMode>(std::clamp<int>(lm, 0, 2));
+                    s.readInt32(lm); sl.loopMode = static_cast<LoopMode>(std::clamp<int>(lm, 0, 3));
                     s.readInt32(sb); sl.syncBarIdx = std::clamp<int>(sb, 0, 4);
                     s.readInt32(sr); sl.syncRateIdx = std::clamp<int>(sr, 0, 2);
                     s.readInt32(vs0); s.readInt32(vs1); s.readInt32(vs2);
@@ -420,7 +428,7 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
 tresult PLUGIN_API WreckageProcessor::getState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer s(state, kLittleEndian);
-    s.writeInt32(10);
+    s.writeInt32(11);
 
     const auto& p = engine_.params();
     const auto& fx = p.fx;
@@ -468,7 +476,9 @@ tresult PLUGIN_API WreckageProcessor::getState(IBStream* state) {
         s.writeFloat(sl.toneLowDb);
         s.writeFloat(sl.toneHighDb);
         s.writeFloat(sl.attackMs);
+        s.writeFloat(sl.decayMs);
         s.writeFloat(sl.releaseMs);
+        s.writeInt32(sl.chokeGroup);
         s.writeInt8(sl.fakeRR ? 1 : 0);
         s.writeInt8(sl.fakeVel ? 1 : 0);
         s.writeInt8(sl.reverse ? 1 : 0);
@@ -554,7 +564,9 @@ void WreckageProcessor::broadcastSlotSummaryToUi(int slotIdx) {
         attrs->setFloat("toneLowNorm", static_cast<double>(std::clamp(sl.toneLowDb / 24.0f + 0.5f, 0.0f, 1.0f)));
         attrs->setFloat("toneHighNorm", static_cast<double>(std::clamp(sl.toneHighDb / 24.0f + 0.5f, 0.0f, 1.0f)));
         attrs->setFloat("attackNorm", static_cast<double>(std::clamp(sl.attackMs / 200.0f, 0.0f, 1.0f)));
+        attrs->setFloat("decayNorm", static_cast<double>(decayMsToNorm(sl.decayMs)));
         attrs->setFloat("releaseNorm", static_cast<double>(releaseMsToNorm(sl.releaseMs)));
+        attrs->setInt("chokeGroup", sl.chokeGroup);
         attrs->setInt("activeVelLayers", sl.activeVelLayerCount());
         int counts[kMaxVelLayers] = {0};
         for (int vl = 0; vl < kMaxVelLayers; ++vl) counts[vl] = sl.rrCountInLayer(vl);
@@ -870,7 +882,8 @@ tresult PLUGIN_API WreckageProcessor::notify(IMessage* message) {
             case 0: s.gain = gainDbToLinear(gainNormToDb(static_cast<float>(fval))); break;
             case 1: s.pitchSemitones = (static_cast<float>(fval) - 0.5f) * 48.0f; break;
             case 2: s.attackMs = static_cast<float>(fval) * 200.0f; break;
-            case 3: s.releaseMs = releaseNormToMs(static_cast<float>(fval)); break;
+            case 3: s.decayMs = decayNormToMs(static_cast<float>(fval)); break;
+            case 4: s.releaseMs = releaseNormToMs(static_cast<float>(fval)); break;
             case 7: s.reverse = (ival != 0); break;
             case 10: s.toneLowDb  = (static_cast<float>(fval) - 0.5f) * 24.0f; break;
             case 11: s.toneHighDb = (static_cast<float>(fval) - 0.5f) * 24.0f; break;
@@ -878,10 +891,11 @@ tresult PLUGIN_API WreckageProcessor::notify(IMessage* message) {
             case 13: s.fakeVel = (ival != 0); break;
             case 14: s.muted = (ival != 0); break;
             case 15: s.soloed = (ival != 0); break;
-            case 16: s.loopMode = static_cast<LoopMode>(std::clamp<int>(static_cast<int>(ival), 0, 2)); break;
+            case 16: s.loopMode = static_cast<LoopMode>(std::clamp<int>(static_cast<int>(ival), 0, 3)); break;
             case 17: s.syncBarIdx = std::clamp<int>(static_cast<int>(ival), 0, 4); break;
             case 18: s.syncRateIdx = std::clamp<int>(static_cast<int>(ival), 0, 2); break;
             case 19: s.velXfade = (ival != 0); break;
+            case 20: s.chokeGroup = std::clamp<int>(static_cast<int>(ival), 0, 4); break;
             default: break;
         }
         return kResultOk;

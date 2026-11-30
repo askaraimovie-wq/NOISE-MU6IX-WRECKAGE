@@ -119,8 +119,12 @@ private:
     bool hadActivePulses_ = false;
     int dragTarget_ = 0;
 
+    std::wstring browserCurrentDir_;
     std::vector<std::wstring> browserCategories_;
+    std::vector<std::wstring> browserCatPaths_;
     std::vector<std::wstring> browserItems_;
+    std::vector<std::wstring> browserItemPaths_;
+    std::vector<bool> browserItemIsDir_;
     int selectedCategory_ = 0;
     int hoveredCategory_ = -1;
     int hoveredItem_ = -1;
