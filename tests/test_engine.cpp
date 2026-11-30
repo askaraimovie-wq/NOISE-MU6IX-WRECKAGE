@@ -107,33 +107,95 @@ int main() {
     pb.mainL = mainL.data(); pb.mainR = mainR.data();
     pb.numSamples = 256; pb.offlineRender = true;
 
-    // 5a: Tight 40ms decay should die out completely before 100ms (18 blocks = 4608 samples)
-    eng.slot(0).releaseMs = 40.0f;
+    // 5a: Tight 40ms DECAY dies out before 100ms even while held
+    eng.slot(0).decayMs = 40.0f;
+    eng.slot(0).releaseMs = 4000.0f;
     eng.triggerNoteOn(48, 1.0f);
     for (int blk = 0; blk < 20; ++blk) eng.process(pb);
     assert(eng.activeVoiceCount() == 0);
 
-    // 5b: FULL (4000ms) should still be actively playing at 100ms!
+    // 5b: DECAY = FULL + RELEASE = FULL (One-Shot) survives Note-Off!
     eng.panicAllNotesOff();
+    eng.slot(0).decayMs = 4000.0f;
     eng.slot(0).releaseMs = 4000.0f;
     eng.triggerNoteOn(48, 1.0f);
+    eng.process(pb);
+    eng.triggerNoteOff(48);
     for (int blk = 0; blk < 20; ++blk) eng.process(pb);
     assert(eng.activeVoiceCount() == 1);
 
-    // 6. Test BPM-Synced Loop (1 BAR @ 140 BPM) + Note-Off fade
+    // 5c: DirectWave/Kontakt style Note-Off RELEASE (25ms) cuts voice cleanly after Note-Off!
     eng.panicAllNotesOff();
-    eng.setHostTempo(140.0);
-    eng.slot(0).loopMode = LoopMode::BpmSync;
-    eng.slot(0).syncBarIdx = 1; // 1 BAR
+    eng.slot(0).decayMs = 4000.0f;
+    eng.slot(0).releaseMs = 25.0f;
+    eng.triggerNoteOn(48, 1.0f);
+    for (int blk = 0; blk < 10; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 1);
+    eng.triggerNoteOff(48);
+    for (int blk = 0; blk < 15; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 0);
+    eng.slot(0).releaseMs = 4000.0f;
+
+    // 6a. Test Glitch-Free BPM: BEAT (150 BPM 1-bar loop @ 80 BPM -> zero stutter, clean silence between slices!)
+    eng.panicAllNotesOff();
+    auto loop150 = makeMonoTone(70560, 0.7f, 330.0f);
+    eng.slot(0).velLayers[0].rrs[0].mics[0] = loop150;
+    eng.setHostTempo(80.0);
+    eng.slot(0).loopMode = LoopMode::BpmBeat;
+    eng.slot(0).syncBarIdx = 1;
     eng.triggerNoteOn(48, 0.9f);
-    for (int blk = 0; blk < 300; ++blk) { // ~1.74 sec (1 bar @ 140bpm = 1.714s -> wraps cleanly!)
+    bool sawSilenceGap = false;
+    for (int blk = 0; blk < 80; ++blk) {
         eng.process(pb);
-        for (int i = 0; i < 256; ++i) assert(std::isfinite(mainL[i]) && std::isfinite(mainR[i]));
+        float pk = 0.0f;
+        for (int i = 0; i < 256; ++i) {
+            assert(std::isfinite(mainL[i]) && std::isfinite(mainR[i]));
+            pk = std::max(pk, std::fabs(mainL[i]));
+        }
+        if (blk >= 45 && blk <= 55 && pk < 1e-4f) sawSilenceGap = true;
     }
-    assert(eng.activeVoiceCount() == 1); // Still looping!
+    assert(sawSilenceGap);
+    assert(eng.activeVoiceCount() == 1);
     eng.triggerNoteOff(48);
     for (int blk = 0; blk < 20; ++blk) eng.process(pb);
-    assert(eng.activeVoiceCount() == 0); // Stopped cleanly on Note-Off!
+    assert(eng.activeVoiceCount() == 0);
+
+    // 6b. Test Smooth BPM: PITCH (150 BPM loop @ 80 BPM -> continuous non-silent audio with 0 glitches!)
+    eng.panicAllNotesOff();
+    eng.slot(0).loopMode = LoopMode::BpmPitch;
+    eng.triggerNoteOn(48, 0.9f);
+    for (int blk = 0; blk < 120; ++blk) {
+        eng.process(pb);
+        float pk = 0.0f;
+        for (int i = 0; i < 256; ++i) pk = std::max(pk, std::fabs(mainL[i]));
+        assert(pk > 0.05f);
+    }
+    eng.triggerNoteOff(48);
+    for (int blk = 0; blk < 20; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 0);
+    eng.slot(0).velLayers[0].rrs[0].mics[0] = longTone;
+
+    // 6c. Test Cross-Key CHOKE GROUPS (Group 1 cuts Group 1 on another key, leaves Group 2 alive!)
+    eng.panicAllNotesOff();
+    eng.slot(0).loopMode = LoopMode::Off;
+    eng.slot(0).chokeGroup = 1;
+    eng.slot(1).midiNote = 49;
+    eng.slot(1).velLayers[0].rrs.resize(1);
+    eng.slot(1).velLayers[0].rrs[0].mics[0] = longTone;
+    eng.slot(1).chokeGroup = 1;
+    eng.slot(2).midiNote = 50;
+    eng.slot(2).velLayers[0].rrs.resize(1);
+    eng.slot(2).velLayers[0].rrs[0].mics[0] = longTone;
+    eng.slot(2).chokeGroup = 2;
+
+    eng.triggerNoteOn(48, 0.9f);
+    eng.triggerNoteOn(50, 0.9f);
+    eng.process(pb);
+    assert(eng.activeVoiceCount() == 2);
+    eng.triggerNoteOn(49, 0.9f);
+    for (int blk = 0; blk < 5; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 2);
+    eng.slot(0).chokeGroup = 0; eng.slot(1).chokeGroup = 0; eng.slot(2).chokeGroup = 0;
 
     // 7. Test Per-Key PERFORM (FLAM + VOICE CANCEL + IDLE-SLEEP GUARD)
     eng.panicAllNotesOff();
@@ -173,7 +235,7 @@ int main() {
     eng.slot(1).midiNote = 49;
     eng.slot(1).velLayers[0].rrs.resize(1);
     eng.slot(1).velLayers[0].rrs[0].mics[0] = makeMonoTone(22050, 0.80f, 2500.0f); // 500ms bright tone
-    eng.slot(1).releaseMs = 4000.0f; // FULL
+    eng.slot(1).decayMs = 4000.0f; eng.slot(1).releaseMs = 4000.0f;
     eng.slot(1).fakeVel = true;
     eng.slot(1).fakeRR = false;
 
@@ -237,7 +299,10 @@ int main() {
     eng.params().fx.revOn = true;
     eng.params().fx.punishOn = true;
     eng.params().fx.punishAmount = 0.55f;
-    eng.slot(0).loopMode = LoopMode::BpmSync;
+    eng.slot(0).loopMode = LoopMode::BpmPitch;
+    eng.slot(0).chokeGroup = 3;
+    eng.slot(0).decayMs = 350.0f;
+    eng.slot(0).releaseMs = 120.0f;
     eng.slot(0).syncBarIdx = 2;
     eng.slot(0).velSplits = {30, 68, 102};
     eng.slot(0).velXfade = true;
@@ -255,7 +320,7 @@ int main() {
     assert(hasMix);
     assert(!eng2.params().stageOn);
     assert(eng2.params().fx.revOn && eng2.params().fx.punishOn);
-    assert(eng2.slot(0).loopMode == LoopMode::BpmSync && eng2.slot(0).syncBarIdx == 2);
+    assert(eng2.slot(0).loopMode == LoopMode::BpmPitch && eng2.slot(0).syncBarIdx == 2 && eng2.slot(0).chokeGroup == 3 && std::fabs(eng2.slot(0).decayMs - 350.0f) < 1.0f && std::fabs(eng2.slot(0).releaseMs - 120.0f) < 1.0f);
     assert(eng2.slot(0).velSplits[0] == 30 && eng2.slot(0).velXfade);
     assert(eng2.slot(0).perf.perfOn && eng2.slot(0).perf.perfMode == PerfMode::Repeat && eng2.slot(0).perf.perfRepeatLoop);
     assert(eng2.slot(0).perf.voiceCancel);
@@ -285,6 +350,6 @@ int main() {
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double realMs = (1000.0 * 256.0 / 44100.0) * 1000.0;
     double cpuPct = (ms / realMs) * 100.0;
-    std::cout << "ALL v1.1.3 CORE TESTS PASSED! 5.8s audio rendered in " << ms << " ms (~" << cpuPct << "% CPU)" << std::endl;
+    std::cout << "ALL v1.1.4 CORE TESTS PASSED! 5.8s audio rendered in " << ms << " ms (~" << cpuPct << "% CPU)" << std::endl;
     return 0;
 }
