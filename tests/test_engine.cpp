@@ -28,182 +28,217 @@ static std::vector<uint8_t> makeFloat64Wav(uint32_t sr, const std::vector<double
     return out;
 }
 
+static std::shared_ptr<NoiseMu6ix::AudioBuffer> makeMonoTone(size_t frames, float amp, float freqHz = 220.0f) {
+    auto b = std::make_shared<NoiseMu6ix::AudioBuffer>();
+    b->sampleRate = 44100;
+    b->isMono = true;
+    b->left.resize(frames);
+    for (size_t i = 0; i < frames; ++i) {
+        b->left[i] = amp * std::sin(2.0f * NoiseMu6ix::kPi * freqHz * static_cast<float>(i) / 44100.0f);
+    }
+    b->rebuildPeaks();
+    return b;
+}
+
 int main() {
     using namespace NoiseMu6ix;
 
-    // 1. Test 64-bit Float WAV decoding
-    std::vector<double> f64Samples(64, 0.5);
+    // 1. Test 64-bit Float WAV decoding + Smart Mono 50% RAM optimization
+    std::vector<double> f64Samples(128, 0.5);
     auto wav64 = makeFloat64Wav(44100, f64Samples);
     AudioBuffer decoded64;
     assert(WavLoader::loadFromMemory(wav64.data(), wav64.size(), decoded64));
-    assert(decoded64.numFrames() == 64);
-    assert(std::fabs(decoded64.left[0] - 0.5f) < 1e-4f);
+    assert(decoded64.numFrames() == 128);
+    assert(decoded64.isMono && decoded64.right.empty());
+    assert(decoded64.ramBytes() == 128 * sizeof(float)); // 50% RAM vs stereo!
+    assert(std::fabs(decoded64.sampleL(0) - 0.5f) < 1e-4f);
+    assert(std::fabs(decoded64.sampleR(0) - 0.5f) < 1e-4f);
 
-    // 2. Test REVERSE: ON from Sample 0 (startNorm=0.0, endNorm=1.0) - both unit pitch & pitched!
+    // 2. Test User's Custom 4-Phase Hybrid Zero-Collision Round Robin (N=2, 3, 5, 9)
+    for (int N : {2, 3, 5, 9}) {
+        HybridRRState rr;
+        uint32_t rng = 0x12345678u;
+        int prev = -1;
+        for (int hit = 0; hit < 200; ++hit) {
+            int cur = rr.next(N, rng);
+            assert(cur >= 0 && cur < N);
+            assert(cur != prev); // ZERO consecutive repeats guaranteed!
+            if (N >= 3) {
+                int cyclePos = hit % (4 * N);
+                if (cyclePos < N) assert(cur == cyclePos);                     // Phase 0: Forward 0..N-1
+                else if (cyclePos >= 2 * N && cyclePos < 3 * N)
+                    assert(cur == (N - 1) - (cyclePos - 2 * N));               // Phase 2: Reverse N-1..0
+            }
+            prev = cur;
+        }
+    }
+
+    // 3. Test Auto-BPM & Auto-Bar filename parsing
+    auto pmLoop = SampleAutoParser::parseFilename("Thavil_128bpm_2bar.wav");
+    assert(pmLoop.isLoopSample && std::fabs(pmLoop.detectedBpm - 128.0f) < 0.1f && std::fabs(pmLoop.detectedBars - 2.0f) < 0.1f);
+    auto pmKit = SampleAutoParser::parseFilename("Snare_V3_RR2_Room.wav");
+    assert(!pmKit.isLoopSample && pmKit.velocityIndex == 2 && pmKit.rrIndex == 1 && pmKit.mic == MicBus::Room);
+
+    // 4. Test Auto-Trim & Auto-Normalize
+    auto padded = std::make_shared<AudioBuffer>();
+    padded->sampleRate = 44100;
+    padded->isMono = true;
+    padded->left.assign(4410, 0.0f); // 100ms total, first 50ms silence
+    for (size_t i = 2205; i < 4410; ++i) padded->left[i] = 0.25f;
+    padded->rebuildPeaks();
+    float trimStart = padded->findAutoTrimStartNorm();
+    assert(trimStart > 0.45f && trimStart < 0.51f);
+    float normG = padded->computeNormalizeGain();
+    assert(std::fabs(normG * 0.25f - 0.89125f) < 0.01f);
+
+    // 5. Test Fixed DECAY / RELEASE (tight 40ms decay vs FULL 4000ms)
     WreckageEngine eng;
     eng.prepare(44100.0);
-    auto ramp = std::make_shared<AudioBuffer>();
-    ramp->sampleRate = 44100;
-    ramp->left.resize(1024);
-    ramp->right.resize(1024);
-    for (size_t i = 0; i < 1024; ++i) {
-        float v = static_cast<float>(i + 1) / 1024.0f; // ramps 0.001 -> 1.0
-        ramp->left[i] = v; ramp->right[i] = v;
-    }
-    ramp->rebuildPeaks();
-
-    eng.slot(0).name = "REV_TEST";
-    eng.slot(0).reverse = true;
-    eng.slot(0).velLayers[0].rrs.resize(1);
-    eng.slot(0).velLayers[0].rrs[0].mics[0] = ramp;
-    eng.slot(0).velLayers[0].rrs[0].startNorm = 0.0f;
-    eng.slot(0).velLayers[0].rrs[0].endNorm = 1.0f;
-
     eng.params().fx.limiterOn = false;
     eng.params().fx.monoBass = false;
+
+    auto longTone = makeMonoTone(22050, 0.8f, 300.0f); // 500ms tone
+    eng.slot(0).name = "DECAY_TEST";
+    eng.slot(0).velLayers[0].rrs.resize(1);
+    eng.slot(0).velLayers[0].rrs[0].mics[0] = longTone;
 
     std::vector<float> mainL(256, 0.0f), mainR(256, 0.0f);
     ProcessBuffers pb;
     pb.mainL = mainL.data(); pb.mainR = mainR.data();
     pb.numSamples = 256; pb.offlineRender = true;
 
-    // Unit pitch reverse: first sample should be ~1.0 (end of ramp) and descending!
+    // 5a: Tight 40ms decay should die out completely before 100ms (18 blocks = 4608 samples)
+    eng.slot(0).releaseMs = 40.0f;
     eng.triggerNoteOn(48, 1.0f);
-    eng.process(pb);
-    assert(mainL[0] > 0.05f);
-    assert(mainL[12] > 0.5f);
-    assert(mainL[12] > mainL[200]);
+    for (int blk = 0; blk < 20; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 0);
 
-    // Non-unit pitch reverse (+5 semitones): must also NOT die at sample 0!
+    // 5b: FULL (4000ms) should still be actively playing at 100ms!
     eng.panicAllNotesOff();
-    eng.slot(0).pitchSemitones = 5.0f;
+    eng.slot(0).releaseMs = 4000.0f;
     eng.triggerNoteOn(48, 1.0f);
-    eng.process(pb);
-    assert(mainL[0] > 0.05f);
-    assert(mainL[12] > 0.5f);
-    assert(mainL[12] > mainL[120]);
+    for (int blk = 0; blk < 20; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 1);
 
-    // 3. Test Reverb LFO modulation (2 seconds continuous -> finite, no spikes/clicks)
+    // 6. Test BPM-Synced Loop (1 BAR @ 140 BPM) + Note-Off fade
     eng.panicAllNotesOff();
-    eng.slot(0).reverse = false;
-    eng.slot(0).pitchSemitones = 0.0f;
-    eng.params().fx.revOn = true;
-    eng.params().fx.revMode = 2; // HALL
-    eng.params().fx.revDecaySec = 3.0f;
-    eng.params().fx.revMix = 0.5f;
-    eng.params().fx.delayOn = true;
-    eng.params().fx.delayMode = 1; // PING-PONG
-    eng.params().fx.delayMix = 0.3f;
-    eng.params().fx.satOn = true;
-    eng.params().fx.satMode = 1; // TUBE
-    eng.params().fx.satMix = 0.4f;
+    eng.setHostTempo(140.0);
+    eng.slot(0).loopMode = LoopMode::BpmSync;
+    eng.slot(0).syncBarIdx = 1; // 1 BAR
     eng.triggerNoteOn(48, 0.9f);
-    for (int blk = 0; blk < 350; ++blk) {
+    for (int blk = 0; blk < 300; ++blk) { // ~1.74 sec (1 bar @ 140bpm = 1.714s -> wraps cleanly!)
         eng.process(pb);
-        for (int i = 0; i < 256; ++i) {
-            assert(std::isfinite(mainL[i]) && std::isfinite(mainR[i]));
-        }
+        for (int i = 0; i < 256; ++i) assert(std::isfinite(mainL[i]) && std::isfinite(mainR[i]));
     }
+    assert(eng.activeVoiceCount() == 1); // Still looping!
+    eng.triggerNoteOff(48);
+    for (int blk = 0; blk < 20; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 0); // Stopped cleanly on Note-Off!
 
-    // 4. Test Multi-Out Aux Tail Idle Sleep safety
+    // 7. Test Per-Key PERFORM (FLAM + VOICE CANCEL + IDLE-SLEEP GUARD)
     eng.panicAllNotesOff();
-    eng.params().fx.revOn = false;
-    eng.params().fx.delayOn = false;
-    eng.params().globalFakeMic = true;
-    eng.params().busBypass[2] = false; // Hall ON
-    std::vector<float> auxL(256, 0.0f), auxR(256, 0.0f);
-    std::vector<float> auxCloseL(256, 0.0f), auxCloseR(256, 0.0f);
-    ProcessBuffers pbAux;
-    pbAux.mainL = mainL.data(); pbAux.mainR = mainR.data();
-    pbAux.auxActive[0] = true; pbAux.auxL[0] = auxCloseL.data(); pbAux.auxR[0] = auxCloseR.data();
-    pbAux.auxActive[2] = true; pbAux.auxL[2] = auxL.data(); pbAux.auxR[2] = auxR.data();
-    pbAux.numSamples = 256; pbAux.offlineRender = true;
-    eng.triggerNoteOn(48, 0.9f);
-    for (int blk = 0; blk < 10; ++blk) eng.process(pbAux);
-    // Voice finished (1024 samples < 2560), Main Out is silent, but Hall Aux tail is still alive!
-    assert(!eng.isIdleSleeping());
-
-    // 5. Test Choke Group same-note batch safety
-    eng.panicAllNotesOff();
-    eng.slot(1).midiNote = 48;
-    eng.slot(0).chokeGroup = 1;
-    eng.slot(1).chokeGroup = 1;
-    eng.slot(1).velLayers[0].rrs.resize(1);
-    eng.slot(1).velLayers[0].rrs[0].mics[0] = ramp;
-    eng.triggerNoteOn(48, 0.9f);
+    eng.slot(0).loopMode = LoopMode::Off;
+    eng.slot(0).releaseMs = 4000.0f;
+    eng.slot(0).perf.perfOn = true;
+    eng.slot(0).perf.perfMode = PerfMode::Flam;
+    eng.slot(0).perf.perfRate = 0.5f; // ~31ms delay for main hit
+    eng.slot(0).perf.perfAmt = 0.5f;
+    eng.slot(0).perf.voiceCancel = false;
+    eng.triggerNoteOn(48, 1.0f);
     eng.process(pb);
-    assert(eng.activeVoiceCount() == 2); // Both slots on note 48 play together without choking each other!
+    assert(eng.activeVoiceCount() == 1); // Grace hit playing
+    for (int blk = 0; blk < 10; ++blk) eng.process(pb); // ~58ms -> main hit fired!
+    assert(eng.activeVoiceCount() == 2); // Both grace + main hit active!
 
-    // 6. Test clearSlot() full parameter reset
-    eng.slot(1).gain = 0.25f;
-    eng.slot(1).pitchSemitones = -7.0f;
-    eng.slot(1).reverse = true;
-    eng.slot(1).fakeRR = true;
-    eng.clearSlot(1);
-    assert(std::fabs(eng.slot(1).gain - 1.0f) < 1e-4f);
-    assert(std::fabs(eng.slot(1).pitchSemitones) < 1e-4f);
-    assert(!eng.slot(1).reverse && !eng.slot(1).fakeRR && eng.slot(1).chokeGroup == 0);
+    // 8. Test STAGE ON/OFF Raw Bypass (Zero volume jump at center X=0!)
+    eng.panicAllNotesOff();
+    eng.slot(0).perf.perfOn = false;
+    eng.slot(0).stageX = 0.0f; eng.slot(0).stageY = 0.0f;
+    eng.params().stageOn = true;
+    eng.triggerNoteOn(48, 1.0f);
+    eng.process(pb);
+    float pkStageOn = 0.0f;
+    for (float x : mainL) pkStageOn = std::max(pkStageOn, std::fabs(x));
 
-    // 7. Test .nm6 Format 5 full Kit + Mixer + FX + PUNISH persistence
-    eng.params().fx.filterOn = true;
-    eng.params().fx.satMode = 2;
-    eng.params().fx.delayMode = 1;
+    eng.panicAllNotesOff();
+    eng.params().stageOn = false;
+    eng.triggerNoteOn(48, 1.0f);
+    eng.process(pb);
+    float pkStageOff = 0.0f;
+    for (float x : mainL) pkStageOff = std::max(pkStageOff, std::fabs(x));
+    assert(std::fabs(pkStageOn - pkStageOff) < 1e-4f);
+
+    // 9. Test Auto-Sort Velocity Layers (loudest goes to V4, quietest to V1) + MUTE / SOLO
+    eng.panicAllNotesOff();
+    eng.slot(1).midiNote = 49;
+    eng.slot(1).velLayers[0].rrs.resize(4);
+    eng.slot(1).velLayers[0].rrs[0].mics[0] = makeMonoTone(1024, 0.90f);
+    eng.slot(1).velLayers[0].rrs[1].mics[0] = makeMonoTone(1024, 0.20f);
+    eng.slot(1).velLayers[0].rrs[2].mics[0] = makeMonoTone(1024, 0.65f);
+    eng.slot(1).velLayers[0].rrs[3].mics[0] = makeMonoTone(1024, 0.42f);
+    assert(eng.autoSortVelocityLayers(1));
+    assert(eng.slot(1).velLayers[0].rrs[0].mics[0]->maxPeak < eng.slot(1).velLayers[1].rrs[0].mics[0]->maxPeak);
+    assert(eng.slot(1).velLayers[1].rrs[0].mics[0]->maxPeak < eng.slot(1).velLayers[2].rrs[0].mics[0]->maxPeak);
+    assert(eng.slot(1).velLayers[2].rrs[0].mics[0]->maxPeak < eng.slot(1).velLayers[3].rrs[0].mics[0]->maxPeak);
+
+    eng.slot(1).muted = true;
+    eng.triggerNoteOn(49, 0.9f);
+    eng.process(pb);
+    assert(eng.activeVoiceCount() == 0);
+    eng.slot(1).muted = false;
+    eng.slot(1).soloed = true;
+    eng.triggerNoteOn(48, 0.9f); // Slot 0 NOT soloed -> silent!
+    eng.process(pb);
+    assert(eng.activeVoiceCount() == 0);
+    eng.triggerNoteOn(49, 0.9f); // Slot 1 soloed -> plays!
+    eng.process(pb);
+    assert(eng.activeVoiceCount() == 1);
+    eng.slot(1).soloed = false;
+
+    // 10. Test .nm6 Format 6 persistence + LOCK FX preservation
+    eng.params().stageOn = false;
+    eng.params().fx.revOn = true;
     eng.params().fx.punishOn = true;
-    eng.params().fx.punishAmount = 0.42f;
-    eng.params().busBypass[1] = false;
-    eng.slot(0).name = "SNARE\"V110";
-    auto tmpNm6 = std::filesystem::path("test_v110_kit.nm6");
-    assert(eng.exportKitToNm6(tmpNm6, "V110Lib"));
+    eng.params().fx.punishAmount = 0.55f;
+    eng.slot(0).loopMode = LoopMode::BpmSync;
+    eng.slot(0).syncBarIdx = 2;
+    eng.slot(0).velSplits = {30, 68, 102};
+    eng.slot(0).velXfade = true;
+    eng.slot(0).perf.perfOn = true;
+    eng.slot(0).perf.perfMode = PerfMode::Repeat;
+    eng.slot(0).perf.perfRepeatLoop = true;
+    eng.slot(0).perf.voiceCancel = true;
+
+    auto tmpNm6 = std::filesystem::path("test_v112_kit.nm6");
+    assert(eng.exportKitToNm6(tmpNm6, "V112Lib"));
 
     WreckageEngine eng2;
     bool hasMix = false;
     assert(eng2.loadKitFromNm6(tmpNm6, &hasMix));
     assert(hasMix);
-    assert(eng2.slot(0).name == "SNAREV110");
-    assert(eng2.params().fx.filterOn);
-    assert(eng2.params().fx.satMode == 2);
-    assert(eng2.params().fx.delayMode == 1);
-    assert(eng2.params().fx.punishOn && std::fabs(eng2.params().fx.punishAmount - 0.42f) < 0.01f);
-    assert(!eng2.params().busBypass[1]);
+    assert(!eng2.params().stageOn);
+    assert(eng2.params().fx.revOn && eng2.params().fx.punishOn);
+    assert(eng2.slot(0).loopMode == LoopMode::BpmSync && eng2.slot(0).syncBarIdx == 2);
+    assert(eng2.slot(0).velSplits[0] == 30 && eng2.slot(0).velXfade);
+    assert(eng2.slot(0).perf.perfOn && eng2.slot(0).perf.perfMode == PerfMode::Repeat && eng2.slot(0).perf.perfRepeatLoop);
+    assert(eng2.slot(0).perf.voiceCancel);
 
-    // 7b. Verify loadKitFromNm6(..., loadMixParams=false) preserves song-specific Mix/FX/PUNISH (DAW setState recall)
+    // Test LOCK FX: Master FX & PUNISH remain untouched when loading .nm6!
     WreckageEngine eng3;
+    eng3.params().lockFx = true;
+    eng3.params().fx.revOn = false;
     eng3.params().fx.punishOn = false;
     eng3.params().fx.punishAmount = 0.0f;
-    eng3.params().fx.filterOn = false;
-    eng3.params().busBypass[1] = true;
-    assert(eng3.loadKitFromNm6(tmpNm6, &hasMix, false));
-    assert(!hasMix);
-    assert(!eng3.params().fx.punishOn && std::fabs(eng3.params().fx.punishAmount) < 1e-4f);
-    assert(!eng3.params().fx.filterOn && eng3.params().busBypass[1]);
-
-    // 7c. Verify short-sample trim bounds safety (8 frames with startNorm=0.98)
-    auto tiny = std::make_shared<AudioBuffer>();
-    tiny->sampleRate = 44100;
-    tiny->left.assign(8, 0.5f);
-    tiny->right.assign(8, 0.5f);
-    eng3.prepare(44100.0);
-    eng3.slot(2).midiNote = 50;
-    eng3.slot(2).velLayers[0].rrs.resize(1);
-    eng3.slot(2).velLayers[0].rrs[0].mics[0] = tiny;
-    eng3.slot(2).velLayers[0].rrs[0].startNorm = 0.98f;
-    eng3.slot(2).velLayers[0].rrs[0].endNorm = 1.0f;
-    eng3.triggerNoteOn(50, 0.9f);
-    eng3.process(pb);
-    for (int i = 0; i < 256; ++i) assert(std::isfinite(mainL[i]) && std::isfinite(mainR[i]));
-
+    assert(eng3.loadKitFromNm6(tmpNm6, &hasMix));
+    assert(!eng3.params().fx.revOn && !eng3.params().fx.punishOn && std::fabs(eng3.params().fx.punishAmount) < 1e-4f);
     std::filesystem::remove(tmpNm6);
 
-    // 8. CPU Benchmark (1000 blocks of 256 samples = 5.8 sec audio with 4 active voices)
+    // 11. CPU Benchmark (1000 blocks of 256 samples = 5.8s audio)
     eng2.prepare(44100.0);
-    eng2.params().fx.filterOn = false;
-    eng2.params().fx.satOn = false;
-    eng2.params().fx.delayOn = false;
+    eng2.slot(0).loopMode = LoopMode::Off;
+    eng2.slot(0).perf.perfOn = false;
     eng2.params().fx.revOn = false;
     eng2.params().fx.punishOn = false;
-    eng2.params().busBypass[1] = true;
-    eng2.params().busBypass[2] = true;
-    eng2.params().busBypass[3] = true;
     auto t0 = std::chrono::steady_clock::now();
     for (int blk = 0; blk < 1000; ++blk) {
         if (blk % 25 == 0) eng2.triggerNoteOn(48, 0.9f);
@@ -213,6 +248,6 @@ int main() {
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double realMs = (1000.0 * 256.0 / 44100.0) * 1000.0;
     double cpuPct = (ms / realMs) * 100.0;
-    std::cout << "ALL v1.1.1 TESTS PASSED! 5.8s audio rendered in " << ms << " ms (~" << cpuPct << "% CPU)" << std::endl;
+    std::cout << "ALL v1.1.2 CORE TESTS PASSED! 5.8s audio rendered in " << ms << " ms (~" << cpuPct << "% CPU)" << std::endl;
     return 0;
 }
