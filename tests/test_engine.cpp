@@ -134,6 +134,44 @@ int main() {
     eng.triggerNoteOff(48);
     for (int blk = 0; blk < 15; ++blk) eng.process(pb);
     assert(eng.activeVoiceCount() == 0);
+
+    // 5d: EXACT 1300ms RELEASE on a 2.5s long-tail sample (MUST NOT cut at 30ms!)
+    eng.panicAllNotesOff();
+    auto longTail25s = makeMonoTone(110250, 0.8f, 250.0f); // 2.5 seconds
+    eng.slot(0).velLayers[0].rrs[0].mics[0] = longTail25s;
+    eng.slot(0).decayMs = 4000.0f;
+    eng.slot(0).releaseMs = 1300.0f;
+    eng.triggerNoteOn(48, 1.0f);
+    eng.process(pb);
+    eng.triggerNoteOff(48);
+    // After 500ms (~86 blocks of 256 @ 44.1kHz): voice MUST still be alive and audible!
+    float pkAt500ms = 0.0f;
+    for (int blk = 0; blk < 86; ++blk) {
+        eng.process(pb);
+        if (blk == 85) {
+            for (int i = 0; i < 256; ++i) pkAt500ms = std::max(pkAt500ms, std::fabs(mainL[i]));
+        }
+    }
+    assert(eng.activeVoiceCount() == 1 && pkAt500ms > 0.03f);
+    // After 1000ms total (~172 blocks): voice MUST still be smoothly fading!
+    for (int blk = 0; blk < 86; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 1);
+    // After 1600ms total (~275 blocks): voice MUST have cleanly finished fading to silence!
+    for (int blk = 0; blk < 105; ++blk) eng.process(pb);
+    assert(eng.activeVoiceCount() == 0);
+
+    // 5e: EXACT 500ms DECAY on 2.5s sample (alive at 250ms, cleanly faded by 650ms)
+    eng.panicAllNotesOff();
+    eng.slot(0).decayMs = 500.0f;
+    eng.slot(0).releaseMs = 4000.0f;
+    eng.triggerNoteOn(48, 1.0f);
+    for (int blk = 0; blk < 43; ++blk) eng.process(pb); // ~250ms
+    assert(eng.activeVoiceCount() == 1);
+    for (int blk = 0; blk < 75; ++blk) eng.process(pb); // ~685ms total
+    assert(eng.activeVoiceCount() == 0);
+
+    eng.slot(0).velLayers[0].rrs[0].mics[0] = longTone;
+    eng.slot(0).decayMs = 4000.0f;
     eng.slot(0).releaseMs = 4000.0f;
 
     // 6a. Test Glitch-Free BPM: BEAT (150 BPM 1-bar loop @ 80 BPM -> zero stutter, clean silence between slices!)
@@ -239,9 +277,9 @@ int main() {
     eng.slot(1).fakeVel = true;
     eng.slot(1).fakeRR = false;
 
-    // 9a: Soft hit (vel=0.22) must decay tighter naturally before 300ms (55 blocks = 14080 samples)
+    // 9a: Soft hit (vel=0.22 -> ~347ms decay -> -66dB by ~382ms) decays naturally before 420ms (73 blocks)
     eng.triggerNoteOn(49, 0.22f);
-    for (int blk = 0; blk < 60; ++blk) eng.process(pb);
+    for (int blk = 0; blk < 74; ++blk) eng.process(pb);
     assert(eng.activeVoiceCount() == 0);
 
     // 9b: Hard hit (vel=0.98) stays alive longer & has higher energy!
@@ -350,6 +388,6 @@ int main() {
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double realMs = (1000.0 * 256.0 / 44100.0) * 1000.0;
     double cpuPct = (ms / realMs) * 100.0;
-    std::cout << "ALL v1.1.4 CORE TESTS PASSED! 5.8s audio rendered in " << ms << " ms (~" << cpuPct << "% CPU)" << std::endl;
+    std::cout << "ALL v1.1.5 CORE TESTS PASSED! 5.8s audio rendered in " << ms << " ms (~" << cpuPct << "% CPU)" << std::endl;
     return 0;
 }
