@@ -10,24 +10,13 @@ namespace NoiseMu6ix {
 constexpr float kPi = 3.14159265358979323846f;
 
 inline float fastExp(float x) {
-    if (x < -12.0f) return 0.0f;
-    if (x > 12.0f) x = 12.0f;
-    float y = x * 1.4426950408889634f;
-    int yi = static_cast<int>(y);
-    if (y < static_cast<float>(yi)) --yi;
-    float yf = y - static_cast<float>(yi);
-    float poly = 1.0f + yf * (0.69314718f + yf * (0.24022651f + yf * 0.05550411f));
-    float sc = 1.0f;
-    if (yi >= 0) {
-        for (int i = 0; i < yi && i < 16; ++i) sc *= 2.0f;
-    } else {
-        for (int i = 0; i < -yi && i < 24; ++i) sc *= 0.5f;
-    }
-    return sc * poly;
+    if (x < -80.0f) return 0.0f;
+    if (x > 20.0f) x = 20.0f;
+    return std::exp(x);
 }
 
 inline float fastPow10(float p) {
-    return fastExp(p * 2.302585092994046f);
+    return std::pow(10.0f, std::clamp(p, -30.0f, 10.0f));
 }
 
 inline float flushDenormal(float x) {

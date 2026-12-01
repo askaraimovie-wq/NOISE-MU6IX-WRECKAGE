@@ -290,11 +290,11 @@ struct Voice {
     float stageDepth = 0.0f;
     bool  stageEnabled = true;
 
-    float envVal = 0.0f;
-    float attackInc = 1.0f;
-    float decayMul = 0.9999f;
+    double envVal = 0.0;
+    double attackInc = 1.0;
+    double decayMul = 0.99999;
     double decayStartFrame = 1e12;
-    float releaseMul = 0.999f;
+    double releaseMul = 0.9999;
     float noteOffReleaseMs = 4000.0f;
     double elapsedHostSamples = 0.0;
     float chokeFade = 1.0f;
@@ -757,15 +757,16 @@ public:
         // - Regular hits stop on Note-Off whenever RELEASE < FULL (< 3500ms); FULL = One-Shot!
         for (auto& v : voices_) {
             if (!v.active || v.midiNote != midiNote || v.releasing) continue;
+            float liveRelMs = slots_[std::clamp(v.slotIndex, 0, kTotalSlots - 1)].releaseMs;
             if (v.loopMode != LoopMode::Off) {
                 v.releasing = true;
-                float rMs = (v.noteOffReleaseMs < 3500.0f) ? std::max(5.0f, v.noteOffReleaseMs) : 25.0f;
-                double fadeSamp = std::max(32.0, static_cast<double>(sr_) * rMs * 0.001);
-                v.releaseMul = fastExp(-6.907755f / static_cast<float>(fadeSamp));
-            } else if (v.noteOffReleaseMs < 3500.0f) {
+                float rMs = (liveRelMs < 3500.0f) ? std::max(5.0f, liveRelMs) : 25.0f;
+                double fadeSamp = std::max(32.0, static_cast<double>(sr_) * static_cast<double>(rMs) * 0.001);
+                v.releaseMul = std::exp(-6.907755278982137 / fadeSamp);
+            } else if (liveRelMs < 3500.0f) {
                 v.releasing = true;
-                double fadeSamp = std::max(32.0, static_cast<double>(sr_) * std::max(5.0f, v.noteOffReleaseMs) * 0.001);
-                v.releaseMul = fastExp(-6.907755f / static_cast<float>(fadeSamp));
+                double fadeSamp = std::max(32.0, static_cast<double>(sr_) * static_cast<double>(std::max(5.0f, liveRelMs)) * 0.001);
+                v.releaseMul = std::exp(-6.907755278982137 / fadeSamp);
             }
         }
     }
@@ -1319,17 +1320,17 @@ public:
                 // True DirectWave / Kontakt Envelope: Attack -> Decay (if < FULL) + Release (on Note-Off if < FULL)
                 if (!v.releasing) {
                     if (!v.decaying) {
-                        if (v.envVal < 1.0f) v.envVal = std::min(1.0f, v.envVal + v.attackInc);
+                        if (v.envVal < 1.0) v.envVal = std::min(1.0, v.envVal + v.attackInc);
                         if (v.loopMode == LoopMode::Off && v.elapsedHostSamples >= v.decayStartFrame) {
                             v.decaying = true;
                         }
                     } else {
                         v.envVal *= v.decayMul;
-                        if (v.envVal <= 0.0005f) { v.active = false; break; }
+                        if (v.envVal <= 0.0005) { v.active = false; break; }
                     }
                 } else {
                     v.envVal *= v.releaseMul;
-                    if (v.envVal <= 0.0005f) { v.active = false; break; }
+                    if (v.envVal <= 0.0005) { v.active = false; break; }
                 }
 
                 float waveEnv = sliceEndFade;
@@ -1351,7 +1352,7 @@ public:
                     continue;
                 }
 
-                float totalGain = v.envVal * waveEnv * v.chokeFade * v.baseGain;
+                float totalGain = static_cast<float>(v.envVal) * waveEnv * v.chokeFade * v.baseGain;
 
                 float sL = 0.0f, sR = 0.0f;
                 if (v.unitPitch) {
@@ -2092,8 +2093,8 @@ private:
         float extraAttackMs = (velStrength > 0.01f && vel < 0.72f && s.loopMode == LoopMode::Off)
             ? (std::pow(1.0f - (vel / 0.72f), 1.45f) * 24.0f * velStrength) : 0.0f;
         float totalAttackMs = std::max(0.2f, s.attackMs + extraAttackMs);
-        double attSamples = sr_ * totalAttackMs * 0.001;
-        v.attackInc = (attSamples <= 1.0) ? 1.0f : static_cast<float>(1.0 / attSamples);
+        double attSamples = static_cast<double>(sr_) * static_cast<double>(totalAttackMs) * 0.001;
+        v.attackInc = (attSamples <= 1.0) ? 1.0 : (1.0 / attSamples);
 
         // Separate DECAY (while held / one-shot tail) vs RELEASE (DirectWave/Kontakt Note-Off fade!)
         float effectiveDecayMs = s.decayMs;
@@ -2106,15 +2107,15 @@ private:
 
         if (effectiveDecayMs >= 3500.0f || s.loopMode != LoopMode::Off) {
             v.decayStartFrame = 1e12;
-            v.decayMul = 0.9999f;
+            v.decayMul = 0.99999;
         } else {
-            double decSamples = std::max(32.0, static_cast<double>(sr_) * std::max(15.0f, effectiveDecayMs) * 0.001);
-            v.decayMul = fastExp(-6.907755f / static_cast<float>(decSamples));
+            double decSamples = std::max(32.0, static_cast<double>(sr_) * static_cast<double>(std::max(15.0f, effectiveDecayMs)) * 0.001);
+            v.decayMul = std::exp(-6.907755278982137 / decSamples);
             v.decayStartFrame = attSamples;
         }
         v.noteOffReleaseMs = s.releaseMs;
-        v.releaseMul = 0.999f;
-        v.envVal = (attSamples <= 1.0) ? 1.0f : 0.0f;
+        v.releaseMul = 0.9999;
+        v.envVal = (attSamples <= 1.0) ? 1.0 : 0.0;
 
         // Layer 5 of Pro Fake Vel: Deep Soft LPF + Low-Mid Thinning + Hard Stick Crack & Sizzle
         v.useVelLpf = (velStrength > 0.05f && vel < 0.85f);

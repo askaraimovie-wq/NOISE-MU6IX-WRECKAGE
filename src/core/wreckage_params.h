@@ -161,19 +161,7 @@ inline float gainDbToNorm(float db) {
 
 inline float gainDbToLinear(float db) {
     if (db <= -59.5f) return 0.0f;
-    float p = db / 20.0f;
-    float x = p * 3.3219280948873626f;
-    int xi = static_cast<int>(x);
-    if (x < static_cast<float>(xi)) --xi;
-    float xf = x - static_cast<float>(xi);
-    float poly = 1.0f + xf * (0.69314718f + xf * (0.24022651f + xf * 0.05550411f));
-    float scale = 1.0f;
-    if (xi >= 0) {
-        for (int i = 0; i < xi && i < 16; ++i) scale *= 2.0f;
-    } else {
-        for (int i = 0; i < -xi && i < 24; ++i) scale *= 0.5f;
-    }
-    return scale * poly;
+    return std::pow(10.0f, db / 20.0f);
 }
 
 // Responsive Logarithmic Percussion Decay mapping (15 ms .. 3000 ms, >= 0.99 = FULL)
