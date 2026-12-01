@@ -1,4 +1,4 @@
-# NOISE MU6IX - WRECKAGE v1.1.4 (Windows & macOS VST3 Editor)
+# NOISE MU6IX - WRECKAGE v1.1.5 (Windows & macOS VST3 Editor)
 
 Low-CPU Cinematic Percussion & Loop Sampler VST3 by Noise Mu6ix Studio.
 
