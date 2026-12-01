@@ -18,7 +18,7 @@ using namespace Steinberg::Vst;
 
 namespace NoiseMu6ix {
 
-static const wchar_t* kWndClassName = L"NoiseMu6ixWreckageD2DViewClass_v114";
+static const wchar_t* kWndClassName = L"NoiseMu6ixWreckageD2DViewClass_v115";
 
 class WreckageOleDropTarget : public IDropTarget {
 public:
@@ -764,8 +764,8 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
     // Toggles Row 1 (y:454..480)
     bool fMic = controller_->getParamNormalized(kParamGlobalFakeMic) >= 0.5;
     const wchar_t* gLabels[3] = {
-        sl.fakeRR  ? L"KEY FAKE RR: ON"  : L"KEY FAKE RR: OFF",
-        sl.fakeVel ? L"KEY FAKE VEL: ON" : L"KEY FAKE VEL: OFF",
+        sl.fakeRR  ? L"SMART RR: ON"     : L"SMART RR: OFF",
+        sl.fakeVel ? L"SMART VEL: ON"    : L"SMART VEL: OFF",
         fMic       ? L"GLOBAL MIC: ON"   : L"GLOBAL MIC: OFF"
     };
     bool gStates[3] = { sl.fakeRR, sl.fakeVel, fMic };
@@ -813,7 +813,7 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
     drawFader(634, 542, 178, 15, sl.pitch,    L"PITCH",   vPitch, th);
     drawFader(440, 592, 116, 15, sl.attack,   L"ATTACK",  vAtt,   th);
     drawFader(568, 592, 116, 15, sl.decay,    L"DECAY",   vDec,   th);
-    drawFader(696, 592, 116, 15, sl.release,  L"RELEASE", vRel,   th, true);
+    drawFader(696, 592, 116, 15, sl.release,  L"RELEASE", vRel,   th, false);
 }
 
 void WreckageWinView::drawStageTab(const ThemePalette& th) {
@@ -974,11 +974,11 @@ void WreckageWinView::drawStageTab(const ThemePalette& th) {
         formatSignedVal(vTL, 32, (selSl.toneLow - 0.5f) * 24.0f, L"dB");
         formatSignedVal(vTH, 32, (selSl.toneHigh - 0.5f) * 24.0f, L"dB");
 
-        drawFader(32,  438, 376, 14, selSl.gainNorm, L"DRUM VOL / GAIN",   vGain,  th, true);
+        drawFader(32,  438, 376, 14, selSl.gainNorm, L"DRUM VOL / GAIN",   vGain,  th, false);
         drawFader(432, 438, 376, 14, selSl.pitch,    L"DRUM TUNE / PITCH", vPitch, th);
         drawFader(32,  488, 246, 14, selSl.attack,   L"DRUM ATTACK",       vAtt,   th);
         drawFader(297, 488, 246, 14, selSl.decay,    L"DRUM DECAY",        vDec,   th);
-        drawFader(562, 488, 246, 14, selSl.release,  L"DRUM RELEASE",      vRel,   th, true);
+        drawFader(562, 488, 246, 14, selSl.release,  L"DRUM RELEASE",      vRel,   th, false);
         drawFader(32,  538, 376, 14, selSl.toneLow,  L"TONE LOW (110 Hz)",  vTL,    th);
         drawFader(432, 538, 376, 14, selSl.toneHigh, L"TONE HI (5.5 kHz)",  vTH,    th);
 
@@ -989,11 +989,9 @@ void WreckageWinView::drawStageTab(const ThemePalette& th) {
             rt_->DrawRectangle(D2D1::RectF(x, 578, x + w, 608), brush_, 1.2f);
             drawText(lbl, x, 578, w, 30, on ? 0xFFFFFFu : th.textPrimary, 9.0f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
         };
-        drawDrumBtn(32,  178, selSl.reverse ? L"REVERSE: ON" : L"REVERSE: OFF", selSl.reverse, th.border);
-        drawDrumBtn(222, 88,  selSl.muted ? L"MUTED" : L"MUTE", selSl.muted, 0xFF3B30u);
-        drawDrumBtn(320, 88,  selSl.soloed ? L"SOLOED" : L"SOLO", selSl.soloed, 0xFFCC00u);
-        drawDrumBtn(432, 180, selSl.fakeRR ? L"KEY FAKE RR: ON" : L"KEY FAKE RR: OFF", selSl.fakeRR, th.accent);
-        drawDrumBtn(628, 180, selSl.fakeVel ? L"KEY FAKE VEL: ON" : L"KEY FAKE VEL: OFF", selSl.fakeVel, th.accent);
+        drawDrumBtn(32,  248, selSl.reverse ? L"REVERSE: ON" : L"REVERSE: OFF", selSl.reverse, th.border);
+        drawDrumBtn(296, 248, selSl.muted   ? L"MUTED"       : L"MUTE",         selSl.muted,   0xFF3B30u);
+        drawDrumBtn(560, 248, selSl.soloed  ? L"SOLOED"      : L"SOLO",         selSl.soloed,  0xFFCC00u);
     }
 }
 
@@ -1129,13 +1127,13 @@ void WreckageWinView::drawPerformTab(const ThemePalette& th) {
         swprintf(vA, 32, L"%d%%", static_cast<int>(std::round(pf.perfRate * 100.0f)));
         swprintf(vB, 32, L"%d%%", static_cast<int>(std::round(pf.perfAmt * 100.0f)));
         drawFader(44, 512, 492, 15, pf.perfRate, L"RATE (DENSITY)", vA, th, false, pf.perfOn);
-        drawFader(44, 572, 492, 15, pf.perfAmt,  L"AMT (DYNAMIC RANGE)", vB, th, true, pf.perfOn);
+        drawFader(44, 572, 492, 15, pf.perfAmt,  L"AMT (DYNAMIC RANGE)", vB, th, false, pf.perfOn);
     } else if (pf.perfMode == PerfMode::Flam) {
         drawText(L"FLAM SETTINGS (LIVE DRUMMER GRACE HIT)", 44, 416, 496, 18, th.textMuted, 9.0f, true);
         double flamMs = 8.0 + (1.0 - pf.perfRate) * 47.0;
         swprintf(vA, 32, L"%d%%", static_cast<int>(std::round(pf.perfAmt * 100.0f)));
         swprintf(vB, 32, L"%.0f ms", flamMs);
-        drawFader(44, 480, 492, 16, pf.perfAmt,  L"AMT (GRACE HIT LEVEL)", vA, th, true, pf.perfOn);
+        drawFader(44, 480, 492, 16, pf.perfAmt,  L"AMT (GRACE HIT LEVEL)", vA, th, false, pf.perfOn);
         drawFader(44, 554, 492, 16, pf.perfRate, L"RATE (FLAM TIGHTNESS)", vB, th, false, pf.perfOn);
     } else if (pf.perfMode == PerfMode::Roll) {
         drawText(L"ROLL SETTINGS (HOLD KEY FOR CONTINUOUS ROLL)", 44, 416, 496, 18, th.textMuted, 9.0f, true);
@@ -1149,7 +1147,7 @@ void WreckageWinView::drawPerformTab(const ThemePalette& th) {
             double rollMs = 35.0 + (1.0 - pf.perfRate) * 165.0;
             swprintf(vA, 32, L"%.0f ms", rollMs);
         }
-        drawFader(238, 474, 298, 16, pf.perfRate, L"ROLL RATE (SPEED)", vA, th, true, pf.perfOn);
+        drawFader(238, 474, 298, 16, pf.perfRate, L"ROLL RATE (SPEED)", vA, th, false, pf.perfOn);
     } else {
         // REPEAT Mode
         static const wchar_t* kRepRates[6] = { L"1/4", L"1/8", L"1/8T", L"1/16", L"1/16T", L"1/32" };
@@ -1168,7 +1166,7 @@ void WreckageWinView::drawPerformTab(const ThemePalette& th) {
 
         drawToggle(224, 430, 312, 42, kRepAcc[aIdx], aIdx > 0, th.accent);
         swprintf(vA, 32, L"%d%%", static_cast<int>(std::round(pf.perfAmt * 100.0f)));
-        drawFader(224, 510, 312, 15, pf.perfAmt, L"ACCENT AMT", vA, th, true, pf.perfOn);
+        drawFader(224, 510, 312, 15, pf.perfAmt, L"ACCENT AMT", vA, th, false, pf.perfOn);
         drawToggle(224, 548, 312, 34, pf.perfRepeatRamp ? L"CURVE INVERT / RAMP: ON" : L"CURVE INVERT / RAMP: OFF", pf.perfRepeatRamp, th.border);
     }
 
@@ -1182,8 +1180,8 @@ void WreckageWinView::drawPerformTab(const ThemePalette& th) {
     wchar_t vRt[32], vRv[32];
     swprintf(vRt, 32, L"%.0f ms", pf.randTime * 25.0f);
     swprintf(vRv, 32, L"+/- %d%%", static_cast<int>(std::round(pf.randVel * 25.0f)));
-    drawFader(584, 486, 210, 15, pf.randTime, L"TIME", vRt, th, true);
-    drawFader(584, 560, 210, 15, pf.randVel,  L"VEL",  vRv, th, true);
+    drawFader(584, 486, 210, 15, pf.randTime, L"TIME", vRt, th, false);
+    drawFader(584, 560, 210, 15, pf.randVel,  L"VEL",  vRv, th, false);
 }
 
 void WreckageWinView::drawMasterFxTab(const ThemePalette& th) {
@@ -1316,7 +1314,7 @@ void WreckageWinView::drawMasterFxTab(const ThemePalette& th) {
         else swprintf(v1, 32, L"%.0f Hz", hz);
         swprintf(v2, 32, L"%d%%", static_cast<int>(std::round(rNorm * 100.0f)));
 
-        drawFader(44, 412, 748, 16, cNorm, L"CUTOFF FREQUENCY", v1, th, true, modEnabled);
+        drawFader(44, 412, 748, 16, cNorm, L"CUTOFF FREQUENCY", v1, th, false, modEnabled);
         drawFader(44, 468, 748, 16, rNorm, L"RESONANCE",        v2, th, false, modEnabled);
     }
     else if (activeFxModule_ == 1) {
@@ -1390,9 +1388,9 @@ void WreckageWinView::drawMasterFxTab(const ThemePalette& th) {
         drawFader(300, 404, 236, 12, mf, L"MID FREQ",          v3, th, false, modEnabled);
         drawFader(556, 404, 236, 12, hf, L"HIGH FREQ",         v5, th, false, modEnabled);
 
-        drawFader(44,  462, 236, 12, lg, L"LOW GAIN",  v2, th, true,  modEnabled);
-        drawFader(300, 462, 236, 12, mg, L"MID GAIN",  v4, th, true,  modEnabled);
-        drawFader(556, 462, 236, 12, hg, L"HIGH GAIN", v6, th, true,  modEnabled);
+        drawFader(44,  462, 236, 12, lg, L"LOW GAIN",  v2, th, false,  modEnabled);
+        drawFader(300, 462, 236, 12, mg, L"MID GAIN",  v4, th, false,  modEnabled);
+        drawFader(556, 462, 236, 12, hg, L"HIGH GAIN", v6, th, false,  modEnabled);
     }
     else if (activeFxModule_ == 2) {
         float cTh = static_cast<float>(controller_->getParamNormalized(kParamCompThresh));
@@ -1445,12 +1443,12 @@ void WreckageWinView::drawMasterFxTab(const ThemePalette& th) {
         swprintf(v5, 32, L"%.1f dB", cKn * 12.0f);
         formatSignedVal(v6, 32, (cMk - 0.5f) * 24.0f, L"dB");
 
-        drawFader(44,  362, 356, 13, cTh, L"THRESHOLD",       v1, th, true,  modEnabled);
+        drawFader(44,  362, 356, 13, cTh, L"THRESHOLD",       v1, th, false,  modEnabled);
         drawFader(436, 362, 356, 13, cRt, L"RATIO",           v2, th, false, modEnabled);
         drawFader(44,  416, 356, 13, cAt, L"ATTACK",          v3, th, false, modEnabled);
         drawFader(436, 416, 356, 13, cRl, L"RELEASE",         v4, th, false, modEnabled);
         drawFader(44,  470, 356, 13, cKn, L"KNEE / SHOULDER", v5, th, false, modEnabled);
-        drawFader(436, 470, 356, 13, cMk, L"MAKEUP",  v6, th, true,  modEnabled);
+        drawFader(436, 470, 356, 13, cMk, L"MAKEUP",  v6, th, false,  modEnabled);
     }
     else if (activeFxModule_ == 3) {
         int sMode = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamSatMode) * 3.0)), 0, 3);
@@ -1518,9 +1516,9 @@ void WreckageWinView::drawMasterFxTab(const ThemePalette& th) {
         formatSignedPct(v2, 32, static_cast<int>(std::round((sWm - 0.5f) * 200.0f)));
         swprintf(v3, 32, L"%d%%", static_cast<int>(std::round(sMx * 100.0f)));
 
-        drawFader(44, 356, 748, 16, sDr, L"DRIVE",       v1, th, true,  modEnabled);
+        drawFader(44, 356, 748, 16, sDr, L"DRIVE",       v1, th, false,  modEnabled);
         drawFader(44, 412, 748, 16, sWm, L"TONE (TILT)", v2, th, false, modEnabled);
-        drawFader(44, 468, 748, 16, sMx, L"MIX",         v3, th, true,  modEnabled);
+        drawFader(44, 468, 748, 16, sMx, L"MIX",         v3, th, false,  modEnabled);
     }
     else if (activeFxModule_ == 4) {
         int dMode = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamDelayMode) * 2.0)), 0, 2);
@@ -1590,11 +1588,11 @@ void WreckageWinView::drawMasterFxTab(const ThemePalette& th) {
         swprintf(v4, 32, L"%d%%", wdPct);
         swprintf(v5, 32, L"%d%%", static_cast<int>(std::round(dMx * 100.0f)));
 
-        drawFader(44,  358, 356, 13, dTm, L"DELAY TIME", v1, th, true,  modEnabled);
+        drawFader(44,  358, 356, 13, dTm, L"DELAY TIME", v1, th, false,  modEnabled);
         drawFader(436, 358, 356, 13, dFb, L"FEEDBACK",   v2, th, false, modEnabled);
         drawFader(44,  412, 356, 13, dTn, L"TONE",       v3, th, false, modEnabled);
         drawFader(436, 412, 356, 13, dWd, L"WIDTH",      v4, th, false, modEnabled);
-        drawFader(44,  468, 748, 13, dMx, L"DELAY MIX",  v5, th, true,  modEnabled);
+        drawFader(44,  468, 748, 13, dMx, L"DELAY MIX",  v5, th, false,  modEnabled);
     }
     else {
         int rMode = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamRevMode) * 2.0)), 0, 2);
@@ -1659,11 +1657,11 @@ void WreckageWinView::drawMasterFxTab(const ThemePalette& th) {
         swprintf(v6, 32, L"%d%%",    static_cast<int>(std::round(rMx * 100.0f)));
 
         drawFader(44,  354, 356, 12, rPd, L"PRE-DELAY",  v1, th, false, modEnabled);
-        drawFader(436, 354, 356, 12, rDc, L"DECAY TIME", v2, th, true,  modEnabled);
+        drawFader(436, 354, 356, 12, rDc, L"DECAY TIME", v2, th, false,  modEnabled);
         drawFader(44,  408, 356, 12, rSz, L"SIZE",       v3, th, false, modEnabled);
         drawFader(436, 408, 356, 12, rLc, L"LOW CUT",    v4, th, false, modEnabled);
         drawFader(44,  462, 356, 12, rHc, L"HIGH CUT",   v5, th, false, modEnabled);
-        drawFader(436, 462, 356, 12, rMx, L"REVERB MIX", v6, th, true,  modEnabled);
+        drawFader(436, 462, 356, 12, rMx, L"REVERB MIX", v6, th, false,  modEnabled);
     }
 
     bool mb  = controller_->getParamNormalized(kParamMonoBass) >= 0.5;
@@ -2802,11 +2800,9 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
                 if (lx < 420) { dragTarget_ = 34; controller_->uiSetSlotProp(selectedSlot_, 10, 0, std::clamp((lx - 32.0f) / 376.0f, 0.0f, 1.0f)); }
                 else { dragTarget_ = 35; controller_->uiSetSlotProp(selectedSlot_, 11, 0, std::clamp((lx - 432.0f) / 376.0f, 0.0f, 1.0f)); }
             } else if (ly >= 578 && ly <= 608) {
-                if (lx >= 32 && lx <= 210) controller_->uiSetSlotProp(selectedSlot_, 7, sl.reverse ? 0 : 1, 0.0);
-                else if (lx >= 222 && lx <= 310) controller_->uiSetSlotProp(selectedSlot_, 14, sl.muted ? 0 : 1, 0.0);
-                else if (lx >= 320 && lx <= 408) controller_->uiSetSlotProp(selectedSlot_, 15, sl.soloed ? 0 : 1, 0.0);
-                else if (lx >= 432 && lx <= 612) controller_->uiSetSlotProp(selectedSlot_, 12, sl.fakeRR ? 0 : 1, 0.0);
-                else if (lx >= 628 && lx <= 808) controller_->uiSetSlotProp(selectedSlot_, 13, sl.fakeVel ? 0 : 1, 0.0);
+                if (lx >= 32 && lx <= 280) controller_->uiSetSlotProp(selectedSlot_, 7, sl.reverse ? 0 : 1, 0.0);
+                else if (lx >= 296 && lx <= 544) controller_->uiSetSlotProp(selectedSlot_, 14, sl.muted ? 0 : 1, 0.0);
+                else if (lx >= 560 && lx <= 808) controller_->uiSetSlotProp(selectedSlot_, 15, sl.soloed ? 0 : 1, 0.0);
             }
         }
     }

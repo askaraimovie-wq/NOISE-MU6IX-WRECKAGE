@@ -18,7 +18,7 @@
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
-@interface NoiseMu6ixWreckageCocoaView_v114 : NSView {
+@interface NoiseMu6ixWreckageCocoaView_v115 : NSView {
     NoiseMu6ix::WreckageMacView* owner_;
     NSTrackingArea* trackingArea_;
 }
@@ -27,7 +27,7 @@ using namespace Steinberg::Vst;
 - (void)onTimerFired:(NSTimer*)timer;
 @end
 
-@implementation NoiseMu6ixWreckageCocoaView_v114
+@implementation NoiseMu6ixWreckageCocoaView_v115
 
 - (instancetype)initWithFrame:(NSRect)frame owner:(NoiseMu6ix::WreckageMacView*)owner {
     self = [super initWithFrame:frame];
@@ -167,14 +167,14 @@ using namespace Steinberg::Vst;
 
 @end
 
-@interface NoiseMu6ixWreckageRenameDelegate_v114 : NSObject <NSTextFieldDelegate> {
+@interface NoiseMu6ixWreckageRenameDelegate_v115 : NSObject <NSTextFieldDelegate> {
     NoiseMu6ix::WreckageMacView* owner_;
 }
 - (instancetype)initWithOwner:(NoiseMu6ix::WreckageMacView*)owner;
 - (void)detachCppOwner;
 @end
 
-@implementation NoiseMu6ixWreckageRenameDelegate_v114
+@implementation NoiseMu6ixWreckageRenameDelegate_v115
 
 - (instancetype)initWithOwner:(NoiseMu6ix::WreckageMacView*)owner {
     self = [super init];
@@ -367,8 +367,8 @@ tresult PLUGIN_API WreckageMacView::attached(void* parent, FIDString type) {
     ViewRect r(0, 0, px, px);
     setRect(r);
 
-    NoiseMu6ixWreckageCocoaView_v114* view =
-        [[NoiseMu6ixWreckageCocoaView_v114 alloc] initWithFrame:NSMakeRect(0, 0, px, px) owner:this];
+    NoiseMu6ixWreckageCocoaView_v115* view =
+        [[NoiseMu6ixWreckageCocoaView_v115 alloc] initWithFrame:NSMakeRect(0, 0, px, px) owner:this];
     [view setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
     [parentView addSubview:view];
     nsViewRef_ = (__bridge_retained void*)view;
@@ -394,7 +394,7 @@ tresult PLUGIN_API WreckageMacView::removed() {
         [timer invalidate];
     }
     if (nsViewRef_) {
-        NoiseMu6ixWreckageCocoaView_v114* view = (__bridge_transfer NoiseMu6ixWreckageCocoaView_v114*)nsViewRef_;
+        NoiseMu6ixWreckageCocoaView_v115* view = (__bridge_transfer NoiseMu6ixWreckageCocoaView_v115*)nsViewRef_;
         nsViewRef_ = nullptr;
         [view detachCppOwner];
         [view removeFromSuperview];
@@ -414,7 +414,7 @@ tresult PLUGIN_API WreckageMacView::onSize(ViewRect* newSize) {
     int h = std::max(200, newSize->getHeight());
     uiScale_ = static_cast<float>(std::min(w, h)) / static_cast<float>(kBaseUiSize);
     if (nsViewRef_) {
-        NoiseMu6ixWreckageCocoaView_v114* view = (__bridge NoiseMu6ixWreckageCocoaView_v114*)nsViewRef_;
+        NoiseMu6ixWreckageCocoaView_v115* view = (__bridge NoiseMu6ixWreckageCocoaView_v115*)nsViewRef_;
         [view setFrame:NSMakeRect(0, 0, w, h)];
         [view setNeedsDisplay:YES];
     }
@@ -423,7 +423,7 @@ tresult PLUGIN_API WreckageMacView::onSize(ViewRect* newSize) {
 
 void WreckageMacView::requestRepaint() {
     if (nsViewRef_) {
-        NoiseMu6ixWreckageCocoaView_v114* view = (__bridge NoiseMu6ixWreckageCocoaView_v114*)nsViewRef_;
+        NoiseMu6ixWreckageCocoaView_v115* view = (__bridge NoiseMu6ixWreckageCocoaView_v115*)nsViewRef_;
         [view setNeedsDisplay:YES];
     }
 }
@@ -788,8 +788,8 @@ void WreckageMacView::drawSourceTab(void* ctxV, const ThemePalette& th) {
 
     bool fMic = controller_->getParamNormalized(kParamGlobalFakeMic) >= 0.5;
     const char* gLabels[3] = {
-        sl.fakeRR  ? "KEY FAKE RR: ON"  : "KEY FAKE RR: OFF",
-        sl.fakeVel ? "KEY FAKE VEL: ON" : "KEY FAKE VEL: OFF",
+        sl.fakeRR  ? "SMART RR: ON"     : "SMART RR: OFF",
+        sl.fakeVel ? "SMART VEL: ON"    : "SMART VEL: OFF",
         fMic       ? "GLOBAL MIC: ON"   : "GLOBAL MIC: OFF"
     };
     bool gStates[3] = { sl.fakeRR, sl.fakeVel, fMic };
@@ -831,7 +831,7 @@ void WreckageMacView::drawSourceTab(void* ctxV, const ThemePalette& th) {
     drawFader(ctx, 634, 542, 178, 15, sl.pitch,    "PITCH",   vPitch, th);
     drawFader(ctx, 440, 592, 116, 15, sl.attack,   "ATTACK",  vAtt,   th);
     drawFader(ctx, 568, 592, 116, 15, sl.decay,    "DECAY",   vDec,   th);
-    drawFader(ctx, 696, 592, 116, 15, sl.release,  "RELEASE", vRel,   th, true);
+    drawFader(ctx, 696, 592, 116, 15, sl.release,  "RELEASE", vRel,   th, false);
 }
 
 void WreckageMacView::drawStageTab(void* ctxV, const ThemePalette& th) {
@@ -962,11 +962,11 @@ void WreckageMacView::drawStageTab(void* ctxV, const ThemePalette& th) {
         formatSignedValMac(vTL, 32, (selSl.toneLow - 0.5f) * 24.0f, "dB");
         formatSignedValMac(vTH, 32, (selSl.toneHigh - 0.5f) * 24.0f, "dB");
 
-        drawFader(ctx, 32,  438, 376, 14, selSl.gainNorm, "DRUM VOL / GAIN",   vGain,  th, true);
+        drawFader(ctx, 32,  438, 376, 14, selSl.gainNorm, "DRUM VOL / GAIN",   vGain,  th, false);
         drawFader(ctx, 432, 438, 376, 14, selSl.pitch,    "DRUM TUNE / PITCH", vPitch, th);
         drawFader(ctx, 32,  488, 246, 14, selSl.attack,   "DRUM ATTACK",       vAtt,   th);
         drawFader(ctx, 297, 488, 246, 14, selSl.decay,    "DRUM DECAY",        vDec,   th);
-        drawFader(ctx, 562, 488, 246, 14, selSl.release,  "DRUM RELEASE",      vRel,   th, true);
+        drawFader(ctx, 562, 488, 246, 14, selSl.release,  "DRUM RELEASE",      vRel,   th, false);
         drawFader(ctx, 32,  538, 376, 14, selSl.toneLow,  "TONE LOW (110 Hz)",  vTL,    th);
         drawFader(ctx, 432, 538, 376, 14, selSl.toneHigh, "TONE HI (5.5 kHz)",  vTH,    th);
 
@@ -975,11 +975,9 @@ void WreckageMacView::drawStageTab(void* ctxV, const ThemePalette& th) {
             cgStrokeRect(ctx, x, 578, w, 30, th.border, 1.2f);
             drawText(lbl, x, 578, w, 30, on ? 0xFFFFFFu : th.textPrimary, 9.0f, true, 1);
         };
-        drawDrumBtn(32,  178, selSl.reverse ? "REVERSE: ON" : "REVERSE: OFF", selSl.reverse, th.border);
-        drawDrumBtn(222, 88,  selSl.muted ? "MUTED" : "MUTE", selSl.muted, 0xFF3B30u);
-        drawDrumBtn(320, 88,  selSl.soloed ? "SOLOED" : "SOLO", selSl.soloed, 0xFFCC00u);
-        drawDrumBtn(432, 180, selSl.fakeRR ? "KEY FAKE RR: ON" : "KEY FAKE RR: OFF", selSl.fakeRR, th.accent);
-        drawDrumBtn(628, 180, selSl.fakeVel ? "KEY FAKE VEL: ON" : "KEY FAKE VEL: OFF", selSl.fakeVel, th.accent);
+        drawDrumBtn(32,  248, selSl.reverse ? "REVERSE: ON" : "REVERSE: OFF", selSl.reverse, th.border);
+        drawDrumBtn(296, 248, selSl.muted   ? "MUTED"       : "MUTE",         selSl.muted,   0xFF3B30u);
+        drawDrumBtn(560, 248, selSl.soloed  ? "SOLOED"      : "SOLO",         selSl.soloed,  0xFFCC00u);
     }
 }
 
@@ -1082,13 +1080,13 @@ void WreckageMacView::drawPerformTab(void* ctxV, const ThemePalette& th) {
         std::snprintf(vA, 32, "%d%%", static_cast<int>(std::round(pf.perfRate * 100.0f)));
         std::snprintf(vB, 32, "%d%%", static_cast<int>(std::round(pf.perfAmt * 100.0f)));
         drawFader(ctx, 44, 512, 492, 15, pf.perfRate, "RATE (DENSITY)", vA, th, false, pf.perfOn);
-        drawFader(ctx, 44, 572, 492, 15, pf.perfAmt,  "AMT (DYNAMIC RANGE)", vB, th, true, pf.perfOn);
+        drawFader(ctx, 44, 572, 492, 15, pf.perfAmt,  "AMT (DYNAMIC RANGE)", vB, th, false, pf.perfOn);
     } else if (pf.perfMode == PerfMode::Flam) {
         drawText("FLAM SETTINGS (LIVE DRUMMER GRACE HIT)", 44, 416, 496, 18, th.textMuted, 9.0f, true, 0);
         double flamMs = 8.0 + (1.0 - pf.perfRate) * 47.0;
         std::snprintf(vA, 32, "%d%%", static_cast<int>(std::round(pf.perfAmt * 100.0f)));
         std::snprintf(vB, 32, "%.0f ms", flamMs);
-        drawFader(ctx, 44, 480, 492, 16, pf.perfAmt,  "AMT (GRACE HIT LEVEL)", vA, th, true, pf.perfOn);
+        drawFader(ctx, 44, 480, 492, 16, pf.perfAmt,  "AMT (GRACE HIT LEVEL)", vA, th, false, pf.perfOn);
         drawFader(ctx, 44, 554, 492, 16, pf.perfRate, "RATE (FLAM TIGHTNESS)", vB, th, false, pf.perfOn);
     } else if (pf.perfMode == PerfMode::Roll) {
         drawText("ROLL SETTINGS (HOLD KEY FOR CONTINUOUS ROLL)", 44, 416, 496, 18, th.textMuted, 9.0f, true, 0);
@@ -1102,7 +1100,7 @@ void WreckageMacView::drawPerformTab(void* ctxV, const ThemePalette& th) {
             double rollMs = 35.0 + (1.0 - pf.perfRate) * 165.0;
             std::snprintf(vA, 32, "%.0f ms", rollMs);
         }
-        drawFader(ctx, 238, 474, 298, 16, pf.perfRate, "ROLL RATE (SPEED)", vA, th, true, pf.perfOn);
+        drawFader(ctx, 238, 474, 298, 16, pf.perfRate, "ROLL RATE (SPEED)", vA, th, false, pf.perfOn);
     } else {
         static const char* kRepRates[6] = { "1/4", "1/8", "1/8T", "1/16", "1/16T", "1/32" };
         static const char* kRepLens[6]  = { "2 HITS", "3 HITS", "4 HITS", "6 HITS", "8 HITS", "16 HITS" };
@@ -1120,7 +1118,7 @@ void WreckageMacView::drawPerformTab(void* ctxV, const ThemePalette& th) {
 
         drawToggle(224, 430, 312, 42, kRepAcc[aIdx], aIdx > 0, th.accent);
         std::snprintf(vA, 32, "%d%%", static_cast<int>(std::round(pf.perfAmt * 100.0f)));
-        drawFader(ctx, 224, 510, 312, 15, pf.perfAmt, "ACCENT AMT", vA, th, true, pf.perfOn);
+        drawFader(ctx, 224, 510, 312, 15, pf.perfAmt, "ACCENT AMT", vA, th, false, pf.perfOn);
         drawToggle(224, 548, 312, 34, pf.perfRepeatRamp ? "CURVE INVERT / RAMP: ON" : "CURVE INVERT / RAMP: OFF", pf.perfRepeatRamp, th.border);
     }
 
@@ -1131,8 +1129,8 @@ void WreckageMacView::drawPerformTab(void* ctxV, const ThemePalette& th) {
     char vRt[32], vRv[32];
     std::snprintf(vRt, 32, "%.0f ms", pf.randTime * 25.0f);
     std::snprintf(vRv, 32, "+/- %d%%", static_cast<int>(std::round(pf.randVel * 25.0f)));
-    drawFader(ctx, 584, 486, 210, 15, pf.randTime, "TIME", vRt, th, true);
-    drawFader(ctx, 584, 560, 210, 15, pf.randVel,  "VEL",  vRv, th, true);
+    drawFader(ctx, 584, 486, 210, 15, pf.randTime, "TIME", vRt, th, false);
+    drawFader(ctx, 584, 560, 210, 15, pf.randVel,  "VEL",  vRv, th, false);
 }
 
 void WreckageMacView::drawMasterFxTab(void* ctxV, const ThemePalette& th) {
@@ -1247,7 +1245,7 @@ void WreckageMacView::drawMasterFxTab(void* ctxV, const ThemePalette& th) {
         else std::snprintf(v1, 32, "%.0f Hz", hz);
         std::snprintf(v2, 32, "%d%%", static_cast<int>(std::round(rNorm * 100.0f)));
 
-        drawFader(ctx, 44, 412, 748, 16, cNorm, "CUTOFF FREQUENCY", v1, th, true, modEnabled);
+        drawFader(ctx, 44, 412, 748, 16, cNorm, "CUTOFF FREQUENCY", v1, th, false, modEnabled);
         drawFader(ctx, 44, 468, 748, 16, rNorm, "RESONANCE",        v2, th, false, modEnabled);
     }
     else if (activeFxModule_ == 1) {
@@ -1315,9 +1313,9 @@ void WreckageMacView::drawMasterFxTab(void* ctxV, const ThemePalette& th) {
         drawFader(ctx, 300, 404, 236, 12, mf, "MID FREQ",  v3, th, false, modEnabled);
         drawFader(ctx, 556, 404, 236, 12, hf, "HIGH FREQ", v5, th, false, modEnabled);
 
-        drawFader(ctx, 44,  462, 236, 12, lg, "LOW GAIN",  v2, th, true,  modEnabled);
-        drawFader(ctx, 300, 462, 236, 12, mg, "MID GAIN",  v4, th, true,  modEnabled);
-        drawFader(ctx, 556, 462, 236, 12, hg, "HIGH GAIN", v6, th, true,  modEnabled);
+        drawFader(ctx, 44,  462, 236, 12, lg, "LOW GAIN",  v2, th, false,  modEnabled);
+        drawFader(ctx, 300, 462, 236, 12, mg, "MID GAIN",  v4, th, false,  modEnabled);
+        drawFader(ctx, 556, 462, 236, 12, hg, "HIGH GAIN", v6, th, false,  modEnabled);
     }
     else if (activeFxModule_ == 2) {
         float cTh = static_cast<float>(controller_->getParamNormalized(kParamCompThresh));
@@ -1364,12 +1362,12 @@ void WreckageMacView::drawMasterFxTab(void* ctxV, const ThemePalette& th) {
         std::snprintf(v5, 32, "%.1f dB", cKn * 12.0f);
         formatSignedValMac(v6, 32, (cMk - 0.5f) * 24.0f, "dB");
 
-        drawFader(ctx, 44,  362, 356, 13, cTh, "THRESHOLD",       v1, th, true,  modEnabled);
+        drawFader(ctx, 44,  362, 356, 13, cTh, "THRESHOLD",       v1, th, false,  modEnabled);
         drawFader(ctx, 436, 362, 356, 13, cRt, "RATIO",           v2, th, false, modEnabled);
         drawFader(ctx, 44,  416, 356, 13, cAt, "ATTACK",          v3, th, false, modEnabled);
         drawFader(ctx, 436, 416, 356, 13, cRl, "RELEASE",         v4, th, false, modEnabled);
         drawFader(ctx, 44,  470, 356, 13, cKn, "KNEE / SHOULDER", v5, th, false, modEnabled);
-        drawFader(ctx, 436, 470, 356, 13, cMk, "MAKEUP",          v6, th, true,  modEnabled);
+        drawFader(ctx, 436, 470, 356, 13, cMk, "MAKEUP",          v6, th, false,  modEnabled);
     }
     else if (activeFxModule_ == 3) {
         int sMode = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamSatMode) * 3.0)), 0, 3);
@@ -1428,9 +1426,9 @@ void WreckageMacView::drawMasterFxTab(void* ctxV, const ThemePalette& th) {
         formatSignedPctMac(v2, 32, static_cast<int>(std::round((sWm - 0.5f) * 200.0f)));
         std::snprintf(v3, 32, "%d%%", static_cast<int>(std::round(sMx * 100.0f)));
 
-        drawFader(ctx, 44, 356, 748, 16, sDr, "DRIVE",       v1, th, true,  modEnabled);
+        drawFader(ctx, 44, 356, 748, 16, sDr, "DRIVE",       v1, th, false,  modEnabled);
         drawFader(ctx, 44, 412, 748, 16, sWm, "TONE (TILT)", v2, th, false, modEnabled);
-        drawFader(ctx, 44, 468, 748, 16, sMx, "MIX",         v3, th, true,  modEnabled);
+        drawFader(ctx, 44, 468, 748, 16, sMx, "MIX",         v3, th, false,  modEnabled);
     }
     else if (activeFxModule_ == 4) {
         int dMode = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamDelayMode) * 2.0)), 0, 2);
@@ -1493,11 +1491,11 @@ void WreckageMacView::drawMasterFxTab(void* ctxV, const ThemePalette& th) {
         std::snprintf(v4, 32, "%d%%", wdPct);
         std::snprintf(v5, 32, "%d%%", static_cast<int>(std::round(dMx * 100.0f)));
 
-        drawFader(ctx, 44,  358, 356, 13, dTm, "DELAY TIME", v1, th, true,  modEnabled);
+        drawFader(ctx, 44,  358, 356, 13, dTm, "DELAY TIME", v1, th, false,  modEnabled);
         drawFader(ctx, 436, 358, 356, 13, dFb, "FEEDBACK",   v2, th, false, modEnabled);
         drawFader(ctx, 44,  412, 356, 13, dTn, "TONE",       v3, th, false, modEnabled);
         drawFader(ctx, 436, 412, 356, 13, dWd, "WIDTH",      v4, th, false, modEnabled);
-        drawFader(ctx, 44,  468, 748, 13, dMx, "DELAY MIX",  v5, th, true,  modEnabled);
+        drawFader(ctx, 44,  468, 748, 13, dMx, "DELAY MIX",  v5, th, false,  modEnabled);
     }
     else {
         int rMode = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamRevMode) * 2.0)), 0, 2);
@@ -1556,11 +1554,11 @@ void WreckageMacView::drawMasterFxTab(void* ctxV, const ThemePalette& th) {
         std::snprintf(v6, 32, "%d%%",    static_cast<int>(std::round(rMx * 100.0f)));
 
         drawFader(ctx, 44,  354, 356, 12, rPd, "PRE-DELAY",  v1, th, false, modEnabled);
-        drawFader(ctx, 436, 354, 356, 12, rDc, "DECAY TIME", v2, th, true,  modEnabled);
+        drawFader(ctx, 436, 354, 356, 12, rDc, "DECAY TIME", v2, th, false,  modEnabled);
         drawFader(ctx, 44,  408, 356, 12, rSz, "SIZE",       v3, th, false, modEnabled);
         drawFader(ctx, 436, 408, 356, 12, rLc, "LOW CUT",    v4, th, false, modEnabled);
         drawFader(ctx, 44,  462, 356, 12, rHc, "HIGH CUT",   v5, th, false, modEnabled);
-        drawFader(ctx, 436, 462, 356, 12, rMx, "REVERB MIX", v6, th, true,  modEnabled);
+        drawFader(ctx, 436, 462, 356, 12, rMx, "REVERB MIX", v6, th, false,  modEnabled);
     }
 
     bool mb  = controller_->getParamNormalized(kParamMonoBass) >= 0.5;
@@ -1724,7 +1722,7 @@ void WreckageMacView::drawSettingsOverlay(void* ctxV, const ThemePalette& th) {
 void WreckageMacView::startInlineRename() {
     if (!nsViewRef_ || renameFieldRef_) return;
     renamingSlot_ = selectedSlot_;
-    NoiseMu6ixWreckageCocoaView_v114* view = (__bridge NoiseMu6ixWreckageCocoaView_v114*)nsViewRef_;
+    NoiseMu6ixWreckageCocoaView_v115* view = (__bridge NoiseMu6ixWreckageCocoaView_v115*)nsViewRef_;
 
     NSRect frame = NSMakeRect(36.0 * uiScale_, 440.0 * uiScale_, 356.0 * uiScale_, 30.0 * uiScale_);
     NSTextField* tf = [[NSTextField alloc] initWithFrame:frame];
@@ -1735,7 +1733,7 @@ void WreckageMacView::startInlineRename() {
     NSString* cur = [NSString stringWithUTF8String:controller_->slotMirror(renamingSlot_).name.c_str()];
     if (cur) tf.stringValue = cur;
 
-    NoiseMu6ixWreckageRenameDelegate_v114* del = [[NoiseMu6ixWreckageRenameDelegate_v114 alloc] initWithOwner:this];
+    NoiseMu6ixWreckageRenameDelegate_v115* del = [[NoiseMu6ixWreckageRenameDelegate_v115 alloc] initWithOwner:this];
     tf.delegate = del;
     [view addSubview:tf];
     renameFieldRef_ = (__bridge_retained void*)tf;
@@ -1751,7 +1749,7 @@ void WreckageMacView::commitInlineRename() {
     NSTextField* tf = (__bridge_transfer NSTextField*)renameFieldRef_;
     renameFieldRef_ = nullptr;
     if (renameDelegateRef_) {
-        NoiseMu6ixWreckageRenameDelegate_v114* del = (__bridge_transfer NoiseMu6ixWreckageRenameDelegate_v114*)renameDelegateRef_;
+        NoiseMu6ixWreckageRenameDelegate_v115* del = (__bridge_transfer NoiseMu6ixWreckageRenameDelegate_v115*)renameDelegateRef_;
         renameDelegateRef_ = nullptr;
         [del detachCppOwner];
         tf.delegate = nil;
@@ -1775,7 +1773,7 @@ void WreckageMacView::cancelInlineRename() {
     NSTextField* tf = (__bridge_transfer NSTextField*)renameFieldRef_;
     renameFieldRef_ = nullptr;
     if (renameDelegateRef_) {
-        NoiseMu6ixWreckageRenameDelegate_v114* del = (__bridge_transfer NoiseMu6ixWreckageRenameDelegate_v114*)renameDelegateRef_;
+        NoiseMu6ixWreckageRenameDelegate_v115* del = (__bridge_transfer NoiseMu6ixWreckageRenameDelegate_v115*)renameDelegateRef_;
         renameDelegateRef_ = nullptr;
         [del detachCppOwner];
         tf.delegate = nil;
@@ -2579,11 +2577,9 @@ void WreckageMacView::onMouseDown(float lx, float ly) {
                 if (lx < 420) { dragTarget_ = 34; controller_->uiSetSlotProp(selectedSlot_, 10, 0, std::clamp((lx - 32.0f) / 376.0f, 0.0f, 1.0f)); }
                 else { dragTarget_ = 35; controller_->uiSetSlotProp(selectedSlot_, 11, 0, std::clamp((lx - 432.0f) / 376.0f, 0.0f, 1.0f)); }
             } else if (ly >= 578 && ly <= 608) {
-                if (lx >= 32 && lx <= 210) controller_->uiSetSlotProp(selectedSlot_, 7, sl.reverse ? 0 : 1, 0.0);
-                else if (lx >= 222 && lx <= 310) controller_->uiSetSlotProp(selectedSlot_, 14, sl.muted ? 0 : 1, 0.0);
-                else if (lx >= 320 && lx <= 408) controller_->uiSetSlotProp(selectedSlot_, 15, sl.soloed ? 0 : 1, 0.0);
-                else if (lx >= 432 && lx <= 612) controller_->uiSetSlotProp(selectedSlot_, 12, sl.fakeRR ? 0 : 1, 0.0);
-                else if (lx >= 628 && lx <= 808) controller_->uiSetSlotProp(selectedSlot_, 13, sl.fakeVel ? 0 : 1, 0.0);
+                if (lx >= 32 && lx <= 280) controller_->uiSetSlotProp(selectedSlot_, 7, sl.reverse ? 0 : 1, 0.0);
+                else if (lx >= 296 && lx <= 544) controller_->uiSetSlotProp(selectedSlot_, 14, sl.muted ? 0 : 1, 0.0);
+                else if (lx >= 560 && lx <= 808) controller_->uiSetSlotProp(selectedSlot_, 15, sl.soloed ? 0 : 1, 0.0);
             }
         }
     } else if (activeTab_ == 2) {

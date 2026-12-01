@@ -228,7 +228,7 @@ tresult PLUGIN_API WreckageController::initialize(FUnknown* context) {
     addRange(kParamLimiterOn,     STR16("Output Limiter"),  1.0, 1);
     addRange(kParamMonoBass,      STR16("Mono Bass"),       1.0, 1);
     addRange(kParamVelCurve,      STR16("Velocity Curve"),  0.5, 2);
-    addRange(kParamGlobalFakeMic, STR16("Global Fake Mic"), 0.0, 1);
+    addRange(kParamGlobalFakeMic, STR16("Global Mic Sim"), 0.0, 1);
     addRange(kParamStageOn,       STR16("3D Stage On"),     1.0, 1);
     addRange(kParamLockFx,        STR16("Lock Master FX"),  0.0, 1);
     addRange(kParamGlobalRR,      STR16("Global RR"),       1.0, 1);
