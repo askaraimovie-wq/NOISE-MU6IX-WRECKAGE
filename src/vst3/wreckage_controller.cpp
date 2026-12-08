@@ -329,8 +329,8 @@ tresult PLUGIN_API WreckageController::setComponentState(IBStream* state) {
     s.readInt8(b); setParamNormalized(kParamPunishOn, b ? 1.0 : 0.0);
     s.readFloat(f); setParamNormalized(kParamPunishAmount, f);
     s.readInt32(iv); setParamNormalized(kParamPunishMode, iv * 0.5);
-    s.readInt32(iv); setParamNormalized(kParamThemeIndex, iv / 9.0);
-    s.readInt32(iv); setParamNormalized(kParamUiZoom, iv * 0.5);
+    s.readInt32(iv); setParamNormalized(kParamThemeIndex, defaultThemeIndex_ / 9.0);
+    s.readInt32(iv); setParamNormalized(kParamUiZoom, defaultZoomIndex_ * 0.5);
 
     if (ver >= 10) {
         s.readInt8(b); setParamNormalized(kParamStageOn, b ? 1.0 : 0.0);
