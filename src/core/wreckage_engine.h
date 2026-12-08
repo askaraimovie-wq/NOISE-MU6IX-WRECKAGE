@@ -344,7 +344,7 @@ struct EngineParams {
     VelocityCurve velCurve = VelocityCurve::Linear;
 
     int themeIndex = 0;
-    int zoomIndex  = 2;
+    int zoomIndex  = 1;
 };
 
 struct ProcessBuffers {
