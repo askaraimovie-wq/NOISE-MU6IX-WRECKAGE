@@ -196,6 +196,7 @@ struct SlotConfig {
 
     SlotPerfConfig perf;
 
+    int linkedSourceSlot = -1; // -1 = own samples, 0..35 = shares AudioBuffer pool (0 MB extra RAM!)
     std::array<VelocityLayer, kMaxVelLayers> velLayers;
     int fakeRRStep = 0;
     int neighborStep = 0;
@@ -404,6 +405,7 @@ public:
         s.velSplits = {36, 72, 104};
         s.velXfade = false;
         s.perf = SlotPerfConfig{};
+        s.linkedSourceSlot = -1;
         s.fakeRRStep = 0;
         s.neighborStep = 0;
     }
@@ -428,7 +430,68 @@ public:
         for (auto& sh : schedHits_) if (sh.active && sh.slotIdx == idx) sh.active = false;
         for (auto& hp : heldPerfs_) if (hp.active && hp.slotIdx == idx) hp.active = false;
         resetSlotDefaultsLocked(slot(idx));
+        for (int i = 0; i < kTotalSlots; ++i) {
+            if (slots_[i].linkedSourceSlot == idx) {
+                slots_[i].linkedSourceSlot = -1;
+                if (!slots_[i].hasAnySample()) {
+                    slots_[i].name = "EMPTY";
+                    slots_[i].hasCustomColor = false;
+                }
+            }
+        }
         recalcRamBytesLocked();
+    }
+
+    int resolveSampleSourceSlot(int slotIdx) const {
+        int idx = std::clamp(slotIdx, 0, kTotalSlots - 1);
+        int lk = slots_[idx].linkedSourceSlot;
+        if (lk >= 0 && lk < kTotalSlots && lk != idx && slots_[lk].hasAnySample()) {
+            return lk;
+        }
+        return idx;
+    }
+
+    bool slotHasEffectiveSample(int slotIdx) const {
+        int src = resolveSampleSourceSlot(slotIdx);
+        return slots_[src].hasAnySample();
+    }
+
+    bool linkSlotToSource(int targetSlot, int sourceSlot) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        int t = std::clamp(targetSlot, 0, kTotalSlots - 1);
+        int s = std::clamp(sourceSlot, 0, kTotalSlots - 1);
+        // Resolve source to root (prevent chained links)
+        if (slots_[s].linkedSourceSlot >= 0 && slots_[s].linkedSourceSlot < kTotalSlots) {
+            s = slots_[s].linkedSourceSlot;
+        }
+        if (t == s || !slots_[s].hasAnySample()) return false;
+        // Clear any own samples on target so RAM is freed cleanly
+        for (int vl = 0; vl < kMaxVelLayers; ++vl) {
+            slots_[t].velLayers[vl].rrs.clear();
+            slots_[t].velLayers[vl].rrState.reset();
+        }
+        slots_[t].linkedSourceSlot = s;
+        if (slots_[t].name == "EMPTY") slots_[t].name = slots_[s].name;
+        if (!slots_[t].hasCustomColor && slots_[s].hasCustomColor) {
+            slots_[t].keyColor = slots_[s].keyColor;
+            slots_[t].hasCustomColor = true;
+        }
+        slots_[t].fakeVel = slots_[s].fakeVel;
+        recalcRamBytesLocked();
+        return true;
+    }
+
+    void unlinkSlot(int targetSlot) {
+        std::lock_guard<std::mutex> lock(stateMutex_);
+        int t = std::clamp(targetSlot, 0, kTotalSlots - 1);
+        if (slots_[t].linkedSourceSlot >= 0) {
+            slots_[t].linkedSourceSlot = -1;
+            if (!slots_[t].hasAnySample()) {
+                slots_[t].name = "EMPTY";
+                slots_[t].hasCustomColor = false;
+            }
+            recalcRamBytesLocked();
+        }
     }
 
     void deleteWaveItem(int slotIdx, int velLayerIdx, int rrIdx) {
@@ -653,6 +716,7 @@ public:
 
         std::lock_guard<std::mutex> lock(stateMutex_);
         auto& s = slot(slotIdx);
+        if (s.linkedSourceSlot >= 0) s.linkedSourceSlot = -1;
         bool firstLoad = !s.hasAnySample();
 
         (void)preferredVelLayer;
@@ -719,7 +783,7 @@ public:
 
         for (int sIdx = 0; sIdx < kTotalSlots; ++sIdx) {
             auto& s = slots_[sIdx];
-            if (s.midiNote != midiNote || !s.hasAnySample()) continue;
+            if (s.midiNote != midiNote || !slotHasEffectiveSample(sIdx)) continue;
             if (s.muted) continue;
             if (anySolo && !s.soloed) continue;
 
@@ -883,6 +947,7 @@ public:
                     ",\"dc\":" + fmtFloatC(s.decayMs) +
                     ",\"r\":" + fmtFloatC(s.releaseMs) +
                     ",\"cg\":" + std::to_string(s.chokeGroup) +
+                    ",\"lk\":" + std::to_string(s.linkedSourceSlot) +
                     ",\"fr\":" + std::to_string(s.fakeRR ? 1 : 0) +
                     ",\"fv\":" + std::to_string(s.fakeVel ? 1 : 0) +
                     ",\"rv\":" + std::to_string(s.reverse ? 1 : 0) +
@@ -1065,6 +1130,11 @@ public:
                 }
                 readIntKey("\"cg\":", s.chokeGroup);
                 s.chokeGroup = std::clamp(s.chokeGroup, 0, 4);
+                int lkVal = -1;
+                if (chunk.find("\"lk\":") != std::string::npos) {
+                    readIntKey("\"lk\":", lkVal);
+                    s.linkedSourceSlot = (lkVal >= 0 && lkVal < kTotalSlots && lkVal != idx) ? lkVal : -1;
+                }
                 readBoolKey("\"fr\":", s.fakeRR);
                 readBoolKey("\"fv\":", s.fakeVel);
                 readBoolKey("\"rv\":", s.reverse);
@@ -1852,7 +1922,7 @@ private:
 
     void fireSlotHitLocked(int slotIdx, int midiNote, float vel01) {
         auto& s = slots_[slotIdx];
-        if (!s.hasAnySample()) return;
+        if (!slotHasEffectiveSample(slotIdx)) return;
 
         // Cross-Key CHOKE GROUP (1..4) + Per-Key VOICE CANCEL (5ms click-free fade)
         float chokeDec = 1.0f / std::max(1.0f, sr_ * 0.005f);
@@ -1878,41 +1948,24 @@ private:
 
     void spawnVoice(int slotIdx, int midiNote, float vel, int vlIdx, float layerMixGain, bool isXfadeSecondary) {
         auto& s = slots_[slotIdx];
-        auto& layer = s.velLayers[vlIdx];
-        int numRRs = static_cast<int>(layer.rrs.size());
+        int srcIdx = resolveSampleSourceSlot(slotIdx);
+        auto& srcSlot = slots_[srcIdx];
+        auto& srcLayer = srcSlot.velLayers[vlIdx];
+        int numRRs = static_cast<int>(srcLayer.rrs.size());
         if (numRRs <= 0) return;
 
-        // Smart Neighbor-Borrow: when KEY FAKE RR is ON and this layer has only 1 RR,
-        // borrow an adjacent populated velocity layer on alternating hits with RMS gain matching!
         int actualVl = vlIdx;
         float borrowGainMatch = 1.0f;
-        if (!isXfadeSecondary && s.fakeRR && params_.globalRR && numRRs == 1 && s.loopMode == LoopMode::Off) {
-            int altVl = -1;
-            if (vlIdx > 0 && !s.velLayers[vlIdx - 1].rrs.empty()) altVl = vlIdx - 1;
-            else if (vlIdx < kMaxVelLayers - 1 && !s.velLayers[vlIdx + 1].rrs.empty()) altVl = vlIdx + 1;
-            if (altVl >= 0) {
-                int bStep = s.neighborStep;
-                s.neighborStep = (s.neighborStep + 1) & 1;
-                if (bStep == 1) {
-                    auto origPrim = layer.rrs[0].primarySource();
-                    auto altPrim  = s.velLayers[altVl].rrs[0].primarySource();
-                    if (origPrim && altPrim && altPrim->rmsLevel > 1e-4f && origPrim->rmsLevel > 1e-4f) {
-                        actualVl = altVl;
-                        borrowGainMatch = std::clamp(origPrim->rmsLevel / altPrim->rmsLevel, 0.55f, 1.85f);
-                    }
-                }
-            }
-        }
-
-        auto& useLayer = s.velLayers[actualVl];
-        int useNumRRs = static_cast<int>(useLayer.rrs.size());
+        auto& useSrcLayer = srcSlot.velLayers[actualVl];
+        int useNumRRs = static_cast<int>(useSrcLayer.rrs.size());
         if (useNumRRs <= 0) return;
 
+        // Independent per-key 4-Phase RR state even when sharing sample pool!
         int chosenRR = 0;
         if (params_.globalRR && useNumRRs > 1) {
-            chosenRR = useLayer.rrState.next(useNumRRs, rngState_);
+            chosenRR = s.velLayers[actualVl].rrState.next(useNumRRs, rngState_);
         }
-        const auto& mm = useLayer.rrs[static_cast<size_t>(chosenRR)];
+        const auto& mm = useSrcLayer.rrs[static_cast<size_t>(chosenRR)];
         auto prim = mm.primarySource();
         if (!prim || prim->numFrames() < 4) return;
 
@@ -2153,12 +2206,17 @@ private:
 
     void recalcRamBytesLocked() {
         uint64_t bytes = 0;
+        std::vector<const AudioBuffer*> seen;
+        seen.reserve(128);
         for (const auto& s : slots_) {
             for (int vl = 0; vl < kMaxVelLayers; ++vl) {
                 for (const auto& it : s.velLayers[vl].rrs) {
                     for (int m = 0; m < 4; ++m) {
-                        if (it.mics[static_cast<size_t>(m)])
-                            bytes += it.mics[static_cast<size_t>(m)]->ramBytes();
+                        const AudioBuffer* ptr = it.mics[static_cast<size_t>(m)].get();
+                        if (ptr && std::find(seen.begin(), seen.end(), ptr) == seen.end()) {
+                            seen.push_back(ptr);
+                            bytes += ptr->ramBytes();
+                        }
                     }
                 }
             }
