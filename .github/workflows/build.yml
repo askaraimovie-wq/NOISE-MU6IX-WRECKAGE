@@ -5,9 +5,27 @@ on:
     branches: [ main, master ]
     tags: [ 'v*' ]
   workflow_dispatch:
+    inputs:
+      macos_runner:
+        description: 'macOS Runner (Switch if arm64 pool is overloaded)'
+        type: choice
+        default: 'macos-15-intel'
+        options:
+          - 'macos-15-intel'
+          - 'macos-14'
+          - 'macos-latest'
+      build_target:
+        description: 'Which platform(s) to build'
+        type: choice
+        default: 'both'
+        options:
+          - 'both'
+          - 'macos-only'
+          - 'windows-only'
 
 jobs:
   build-windows-vst3:
+    if: ${{ inputs.build_target != 'macos-only' }}
     runs-on: windows-latest
 
     steps:
@@ -61,7 +79,8 @@ jobs:
           path: NOISE_MU6IX_WRECKAGE_v${{ steps.ver.outputs.version }}_Windows_x64.zip
 
   build-macos-vst3:
-    runs-on: macos-latest
+    if: ${{ inputs.build_target != 'windows-only' }}
+    runs-on: ${{ inputs.macos_runner || 'macos-15-intel' }}
 
     steps:
       - name: Checkout Repository
@@ -73,7 +92,7 @@ jobs:
           set -euo pipefail
           v=$(tr -d '\r\n' < VERSION)
           echo "version=$v" >> "$GITHUB_OUTPUT"
-          echo "Building NOISE MU6IX WRECKAGE v$v (macOS Universal Commercial)"
+          echo "Building NOISE MU6IX WRECKAGE v$v (macOS Universal Commercial on $(uname -m))"
 
       - name: Clone Steinberg VST3 SDK & Xiph libFLAC
         run: |
@@ -86,36 +105,53 @@ jobs:
       - name: Build Apple Silicon (arm64)
         run: |
           set -euo pipefail
+          HOST_ARCH=$(uname -m)
+          if [ "$HOST_ARCH" = "arm64" ]; then
+            UTIL_FLAG="ON"
+          else
+            UTIL_FLAG="OFF"
+          fi
           cmake -B build_arm64 -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_SYSTEM_PROCESSOR=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-            -DSMTG_ADD_VST3_UTILITIES=ON \
-            -DSMTG_CREATE_MODULE_INFO=ON
+            -DSMTG_ADD_VST3_UTILITIES=$UTIL_FLAG \
+            -DSMTG_CREATE_MODULE_INFO=$UTIL_FLAG
           cmake --build build_arm64 --config Release --target WRECKAGE --parallel
 
       - name: Build Intel (x86_64)
         run: |
           set -euo pipefail
+          HOST_ARCH=$(uname -m)
+          if [ "$HOST_ARCH" = "x86_64" ]; then
+            UTIL_FLAG="ON"
+          else
+            UTIL_FLAG="OFF"
+          fi
           cmake -B build_x86_64 -DCMAKE_BUILD_TYPE=Release \
             -DCMAKE_OSX_ARCHITECTURES=x86_64 \
             -DCMAKE_SYSTEM_PROCESSOR=x86_64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=11.0 \
-            -DSMTG_ADD_VST3_UTILITIES=OFF \
-            -DSMTG_CREATE_MODULE_INFO=OFF
+            -DSMTG_ADD_VST3_UTILITIES=$UTIL_FLAG \
+            -DSMTG_CREATE_MODULE_INFO=$UTIL_FLAG
           cmake --build build_x86_64 --config Release --target WRECKAGE --parallel
 
       - name: Create Universal Binary & Package macOS ZIP
         run: |
           set -euo pipefail
           ver="${{ steps.ver.outputs.version }}"
+          HOST_ARCH=$(uname -m)
           ARM_VST=$(find build_arm64 -type d -name "WRECKAGE.vst3" | head -n 1)
           X64_VST=$(find build_x86_64 -type d -name "WRECKAGE.vst3" | head -n 1)
           test -n "$ARM_VST"
           test -n "$X64_VST"
           DIST="dist/NOISE_MU6IX_WRECKAGE_v${ver}_macOS"
           mkdir -p "$DIST"
-          cp -R "$ARM_VST" "$DIST/WRECKAGE.vst3"
+          if [ "$HOST_ARCH" = "x86_64" ]; then
+            cp -R "$X64_VST" "$DIST/WRECKAGE.vst3"
+          else
+            cp -R "$ARM_VST" "$DIST/WRECKAGE.vst3"
+          fi
           lipo -create \
             "$ARM_VST/Contents/MacOS/WRECKAGE" \
             "$X64_VST/Contents/MacOS/WRECKAGE" \
