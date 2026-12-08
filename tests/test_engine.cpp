@@ -373,6 +373,35 @@ int main() {
     assert(!eng3.params().fx.revOn && !eng3.params().fx.punishOn && std::fabs(eng3.params().fx.punishAmount) < 1e-4f);
     std::filesystem::remove(tmpNm6);
 
+    // 10b. Test Method 1 Key Link (0 MB Extra RAM + Independent Perform + .rkg Save/Load + Safe Unlink)
+    eng.panicAllNotesOff();
+    eng.resetKit();
+    eng.slot(0).name = "THAVIL";
+    eng.slot(0).midiNote = 48; // C3
+    eng.slot(0).velLayers[0].rrs.resize(2);
+    eng.slot(0).velLayers[0].rrs[0].mics[0] = makeMonoTone(22050, 0.7f, 220.0f);
+    eng.slot(0).velLayers[0].rrs[1].mics[0] = makeMonoTone(22050, 0.7f, 240.0f);
+    assert(eng.linkSlotToSource(2, 0)); // Link D3 (slot 2) -> C3 (slot 0)
+    uint64_t ramBefore = eng.totalSampleRamBytes();
+    assert(eng.linkSlotToSource(4, 0)); // Link E3 (slot 4) -> C3 (slot 0)
+    assert(eng.totalSampleRamBytes() == ramBefore); // 0 BYTES extra RAM!
+
+    eng.slot(2).perf.perfOn = true;
+    eng.slot(2).perf.perfMode = PerfMode::Flam;
+    eng.triggerNoteOn(50, 0.9f); // D3 triggers C3's sample with D3's FLAM!
+    eng.process(pb);
+    assert(eng.activeVoiceCount() == 1);
+
+    auto tmpRkg = std::filesystem::path("test_v116_kit.rkg");
+    assert(eng.exportKitToNm6(tmpRkg, "V116Lib"));
+    WreckageEngine engRkg;
+    assert(engRkg.loadKitFromNm6(tmpRkg));
+    assert(engRkg.slot(2).linkedSourceSlot == 0 && engRkg.slot(4).linkedSourceSlot == 0);
+    assert(engRkg.slotHasEffectiveSample(2));
+    engRkg.clearSlot(0); // Clearing source C3 must cleanly unlink D3 & E3!
+    assert(engRkg.slot(2).linkedSourceSlot == -1 && engRkg.slot(4).linkedSourceSlot == -1);
+    std::filesystem::remove(tmpRkg);
+
     // 11. CPU Benchmark (1000 blocks of 256 samples = 5.8s audio)
     eng2.prepare(44100.0);
     eng2.slot(0).loopMode = LoopMode::Off;
@@ -388,6 +417,6 @@ int main() {
     double ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     double realMs = (1000.0 * 256.0 / 44100.0) * 1000.0;
     double cpuPct = (ms / realMs) * 100.0;
-    std::cout << "ALL v1.1.5 CORE TESTS PASSED! 5.8s audio rendered in " << ms << " ms (~" << cpuPct << "% CPU)" << std::endl;
+    std::cout << "ALL v1.1.6 CORE TESTS PASSED! 5.8s audio rendered in " << ms << " ms (~" << cpuPct << "% CPU)" << std::endl;
     return 0;
 }
