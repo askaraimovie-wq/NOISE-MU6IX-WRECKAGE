@@ -66,9 +66,8 @@ elseif(APPLE)
     set_source_files_properties(src/vst3/wreckage_view_mac.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 endif()
 
-function(wreckage_configure_target TARGET_NAME IS_CREATOR OUTPUT_BASENAME)
+function(wreckage_configure_target TARGET_NAME IS_CREATOR)
     smtg_add_vst3plugin(${TARGET_NAME} ${WRECKAGE_SOURCES})
-    set_target_properties(${TARGET_NAME} PROPERTIES OUTPUT_NAME "${OUTPUT_BASENAME}")
     target_include_directories(${TARGET_NAME} PRIVATE
         "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
         "${CMAKE_CURRENT_SOURCE_DIR}/src/vst3"
@@ -106,9 +105,9 @@ function(wreckage_configure_target TARGET_NAME IS_CREATOR OUTPUT_BASENAME)
 endfunction()
 
 # Commercial Player (Windows & macOS)
-wreckage_configure_target(WRECKAGE 0 "WRECKAGE")
+wreckage_configure_target(WRECKAGE 0)
 
 # Creator Edition (Windows ONLY)
 if(WIN32)
-    wreckage_configure_target(WRECKAGE_Creator 1 "WRECKAGE Creator")
+    wreckage_configure_target(WRECKAGE_Creator 1)
 endif()
