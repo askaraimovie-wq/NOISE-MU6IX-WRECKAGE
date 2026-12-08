@@ -66,39 +66,49 @@ elseif(APPLE)
     set_source_files_properties(src/vst3/wreckage_view_mac.mm PROPERTIES COMPILE_FLAGS "-fobjc-arc")
 endif()
 
-smtg_add_vst3plugin(WRECKAGE ${WRECKAGE_SOURCES})
-target_include_directories(WRECKAGE PRIVATE
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
-    "${CMAKE_CURRENT_SOURCE_DIR}/src/vst3"
-    "${CMAKE_CURRENT_BINARY_DIR}/generated"
-    "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flac/include"
-)
-target_compile_definitions(WRECKAGE PRIVATE
-    WRECKAGE_USE_FLAC=1
-    FLAC__NO_DLL=1
-)
-target_link_libraries(WRECKAGE PRIVATE
-    sdk
-    FLAC::FLAC
-)
+function(wreckage_configure_target TARGET_NAME IS_CREATOR OUTPUT_BASENAME)
+    smtg_add_vst3plugin(${TARGET_NAME} ${WRECKAGE_SOURCES})
+    set_target_properties(${TARGET_NAME} PROPERTIES OUTPUT_NAME "${OUTPUT_BASENAME}")
+    target_include_directories(${TARGET_NAME} PRIVATE
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/vst3"
+        "${CMAKE_CURRENT_BINARY_DIR}/generated"
+        "${CMAKE_CURRENT_SOURCE_DIR}/third_party/flac/include"
+    )
+    target_compile_definitions(${TARGET_NAME} PRIVATE
+        WRECKAGE_USE_FLAC=1
+        FLAC__NO_DLL=1
+        WRECKAGE_CREATOR=${IS_CREATOR}
+    )
+    target_link_libraries(${TARGET_NAME} PRIVATE
+        sdk
+        FLAC::FLAC
+    )
+    if(MSVC)
+        target_compile_options(${TARGET_NAME} PRIVATE /utf-8)
+    endif()
+    if(WIN32)
+        target_compile_definitions(${TARGET_NAME} PRIVATE UNICODE _UNICODE NOMINMAX)
+        target_link_libraries(${TARGET_NAME} PRIVATE
+            legacy_stdio_definitions d2d1 dwrite ole32 shell32 comdlg32 uuid shlwapi user32 gdi32
+        )
+    elseif(APPLE)
+        smtg_target_set_bundle(${TARGET_NAME}
+            BUNDLE_IDENTIFIER "studio.noisemu6ix.wreckage"
+            COMPANY_NAME "Noise Mu6ix Studio"
+        )
+        target_link_libraries(${TARGET_NAME} PRIVATE
+            "-framework Cocoa"
+            "-framework CoreGraphics"
+            "-framework UniformTypeIdentifiers"
+        )
+    endif()
+endfunction()
 
-if(MSVC)
-    target_compile_options(WRECKAGE PRIVATE /utf-8)
-endif()
+# Commercial Player (Windows & macOS)
+wreckage_configure_target(WRECKAGE 0 "WRECKAGE")
 
+# Creator Edition (Windows ONLY)
 if(WIN32)
-    target_compile_definitions(WRECKAGE PRIVATE UNICODE _UNICODE NOMINMAX)
-    target_link_libraries(WRECKAGE PRIVATE
-        legacy_stdio_definitions d2d1 dwrite ole32 shell32 comdlg32 uuid shlwapi user32 gdi32
-    )
-elseif(APPLE)
-    smtg_target_set_bundle(WRECKAGE
-        BUNDLE_IDENTIFIER "studio.noisemu6ix.wreckage"
-        COMPANY_NAME "Noise Mu6ix Studio"
-    )
-    target_link_libraries(WRECKAGE PRIVATE
-        "-framework Cocoa"
-        "-framework CoreGraphics"
-        "-framework UniformTypeIdentifiers"
-    )
+    wreckage_configure_target(WRECKAGE_Creator 1 "WRECKAGE Creator")
 endif()
