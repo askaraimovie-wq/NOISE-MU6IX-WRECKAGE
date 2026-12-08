@@ -17,7 +17,7 @@ public:
     Steinberg::tresult PLUGIN_API attached(void* parent, Steinberg::FIDString type) SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API removed() SMTG_OVERRIDE;
     Steinberg::tresult PLUGIN_API onSize(Steinberg::ViewRect* newSize) SMTG_OVERRIDE;
-    Steinberg::tresult PLUGIN_API canResize() SMTG_OVERRIDE { return Steinberg::kResultTrue; }
+    Steinberg::tresult PLUGIN_API canResize() SMTG_OVERRIDE { return Steinberg::kResultFalse; }
 
     // Cocoa view callbacks
     void paintWithContext(void* cgCtx);
@@ -82,6 +82,7 @@ private:
     bool followMidi_ = true;
     int activeBank_ = 0;         // 0: C3-B3, 1: C4-B4, 2: C5-B5
     int selectedSlot_ = 0;
+    int linkSourceSlot_ = -1;
     int selectedVelLayer_ = 0;   // 0..3
     int selectedRR_ = 0;         // 0..8
     int keyboardOctaveOffset_ = 0;

@@ -37,6 +37,7 @@ struct UiSlotMirror {
     float decay = 1.0f;
     float release = 1.0f;
     int chokeGroup = 0;
+    int linkedSourceSlot = -1;
     float stageX = 0.0f;
     float stageY = 0.0f;
     bool fakeRR = false;
@@ -99,6 +100,12 @@ public:
     void uiRequestFullSync();
     void uiResetKit();
     void uiClearSlot(int slotIdx);
+    void uiLinkSlot(int targetSlot, int sourceSlot);
+    void uiUnlinkSlot(int targetSlot);
+    void uiSetDefaultTheme(int themeIdx);
+    void uiSetDefaultZoom(int zoomIdx);
+    int defaultThemeIndex() const { return defaultThemeIndex_; }
+    int defaultZoomIndex() const { return defaultZoomIndex_; }
     void uiDeleteWaveItem(int slotIdx, int velLayerIdx, int rrIdx);
     void uiAutoSortVel(int slotIdx);
     void uiAutoTrimWave(int slotIdx, int velLayerIdx, int rrIdx);
@@ -193,6 +200,8 @@ private:
     uint64_t notesLo_ = 0;
     uint64_t notesHi_ = 0;
     int saveFlashTicks_ = 0;
+    int defaultThemeIndex_ = 0;
+    int defaultZoomIndex_ = 1;
 };
 
 } // namespace NoiseMu6ix

@@ -18,7 +18,7 @@
 using namespace Steinberg;
 using namespace Steinberg::Vst;
 
-@interface NoiseMu6ixWreckageCocoaView_v115 : NSView {
+@interface NoiseMu6ixWreckageCocoaView_v116 : NSView {
     NoiseMu6ix::WreckageMacView* owner_;
     NSTrackingArea* trackingArea_;
 }
@@ -27,7 +27,7 @@ using namespace Steinberg::Vst;
 - (void)onTimerFired:(NSTimer*)timer;
 @end
 
-@implementation NoiseMu6ixWreckageCocoaView_v115
+@implementation NoiseMu6ixWreckageCocoaView_v116
 
 - (instancetype)initWithFrame:(NSRect)frame owner:(NoiseMu6ix::WreckageMacView*)owner {
     self = [super initWithFrame:frame];
@@ -167,14 +167,14 @@ using namespace Steinberg::Vst;
 
 @end
 
-@interface NoiseMu6ixWreckageRenameDelegate_v115 : NSObject <NSTextFieldDelegate> {
+@interface NoiseMu6ixWreckageRenameDelegate_v116 : NSObject <NSTextFieldDelegate> {
     NoiseMu6ix::WreckageMacView* owner_;
 }
 - (instancetype)initWithOwner:(NoiseMu6ix::WreckageMacView*)owner;
 - (void)detachCppOwner;
 @end
 
-@implementation NoiseMu6ixWreckageRenameDelegate_v115
+@implementation NoiseMu6ixWreckageRenameDelegate_v116
 
 - (instancetype)initWithOwner:(NoiseMu6ix::WreckageMacView*)owner {
     self = [super init];
@@ -289,6 +289,16 @@ static bool hasExtCIMac(const std::filesystem::path& p, const char* targetLower)
     return ext == targetLower;
 }
 
+static bool isPresetExtMac(const std::filesystem::path& p) {
+    return hasExtCIMac(p, ".rkg") || hasExtCIMac(p, ".nm6");
+}
+
+static int zoomIndexToPixelsMac(int zIdx) {
+    if (zIdx <= 0) return 540; // 75%
+    if (zIdx == 1) return 720; // 100% (Default)
+    return 900;                // 125%
+}
+
 static uint32_t contrastTextMac(uint32_t bgRgb) {
     int r = (bgRgb >> 16) & 0xFF;
     int g = (bgRgb >> 8)  & 0xFF;
@@ -329,12 +339,12 @@ static inline void cgStrokeEllipse(CGContextRef ctx, float cx, float cy, float r
 
 WreckageMacView::WreckageMacView(WreckageController* controller)
     : CPluginView(nullptr), controller_(controller) {
-    int zIdx = 2;
+    int zIdx = 1;
     if (controller_) {
         zIdx = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamUiZoom) * 2.0)), 0, 2);
     }
-    uiScale_ = (zIdx == 0) ? 0.50f : ((zIdx == 1) ? 0.75f : 1.00f);
-    int px = static_cast<int>(std::round(kBaseUiSize * uiScale_));
+    int px = zoomIndexToPixelsMac(zIdx);
+    uiScale_ = static_cast<float>(px) / static_cast<float>(kBaseUiSize);
     ViewRect r(0, 0, px, px);
     setRect(r);
     NSMutableDictionary* fc = [NSMutableDictionary dictionary];
@@ -367,8 +377,8 @@ tresult PLUGIN_API WreckageMacView::attached(void* parent, FIDString type) {
     ViewRect r(0, 0, px, px);
     setRect(r);
 
-    NoiseMu6ixWreckageCocoaView_v115* view =
-        [[NoiseMu6ixWreckageCocoaView_v115 alloc] initWithFrame:NSMakeRect(0, 0, px, px) owner:this];
+    NoiseMu6ixWreckageCocoaView_v116* view =
+        [[NoiseMu6ixWreckageCocoaView_v116 alloc] initWithFrame:NSMakeRect(0, 0, px, px) owner:this];
     [view setAutoresizingMask:(NSViewWidthSizable | NSViewHeightSizable)];
     [parentView addSubview:view];
     nsViewRef_ = (__bridge_retained void*)view;
@@ -394,7 +404,7 @@ tresult PLUGIN_API WreckageMacView::removed() {
         [timer invalidate];
     }
     if (nsViewRef_) {
-        NoiseMu6ixWreckageCocoaView_v115* view = (__bridge_transfer NoiseMu6ixWreckageCocoaView_v115*)nsViewRef_;
+        NoiseMu6ixWreckageCocoaView_v116* view = (__bridge_transfer NoiseMu6ixWreckageCocoaView_v116*)nsViewRef_;
         nsViewRef_ = nullptr;
         [view detachCppOwner];
         [view removeFromSuperview];
@@ -414,7 +424,7 @@ tresult PLUGIN_API WreckageMacView::onSize(ViewRect* newSize) {
     int h = std::max(200, newSize->getHeight());
     uiScale_ = static_cast<float>(std::min(w, h)) / static_cast<float>(kBaseUiSize);
     if (nsViewRef_) {
-        NoiseMu6ixWreckageCocoaView_v115* view = (__bridge NoiseMu6ixWreckageCocoaView_v115*)nsViewRef_;
+        NoiseMu6ixWreckageCocoaView_v116* view = (__bridge NoiseMu6ixWreckageCocoaView_v116*)nsViewRef_;
         [view setFrame:NSMakeRect(0, 0, w, h)];
         [view setNeedsDisplay:YES];
     }
@@ -423,7 +433,7 @@ tresult PLUGIN_API WreckageMacView::onSize(ViewRect* newSize) {
 
 void WreckageMacView::requestRepaint() {
     if (nsViewRef_) {
-        NoiseMu6ixWreckageCocoaView_v115* view = (__bridge NoiseMu6ixWreckageCocoaView_v115*)nsViewRef_;
+        NoiseMu6ixWreckageCocoaView_v116* view = (__bridge NoiseMu6ixWreckageCocoaView_v116*)nsViewRef_;
         [view setNeedsDisplay:YES];
     }
 }
@@ -543,6 +553,7 @@ void WreckageMacView::drawHeader(void* ctxV, const ThemePalette& th) {
     drawText("<", 486, 12, 22, 44, th.textPrimary, 12.0f, true, 1);
     drawText(">", 508, 12, 22, 44, th.textPrimary, 12.0f, true, 1);
 
+#if WRECKAGE_CREATOR
     bool savedFlash = controller_->saveFlashTicks() > 0;
     cgFillRect(ctx, 536, 12, 40, 44, savedFlash ? 0x28CD41u : th.panelBg);
     cgStrokeRect(ctx, 536, 12, 40, 44, th.border, 1.5f);
@@ -550,6 +561,7 @@ void WreckageMacView::drawHeader(void* ctxV, const ThemePalette& th) {
     cgStrokeRect(ctx, 546, 22, 20, 24, icoCol, 1.8f);
     cgFillRect(ctx, 550, 22, 11, 8, icoCol);
     cgStrokeRect(ctx, 550, 35, 12, 11, icoCol, 1.3f);
+#endif
 
     bool fxLocked = controller_->getParamNormalized(kParamLockFx) >= 0.5;
     cgFillRect(ctx, 580, 12, 32, 44, fxLocked ? th.accent : th.panelBg);
@@ -587,6 +599,7 @@ void WreckageMacView::drawHeader(void* ctxV, const ThemePalette& th) {
 
 void WreckageMacView::drawTabs(void* ctxV, const ThemePalette& th) {
     CGContextRef ctx = static_cast<CGContextRef>(ctxV);
+#if WRECKAGE_CREATOR
     const char* tabNames[4] = { "SOURCE", "STAGE & MIX", "PERFORM", "MASTER FX" };
     for (int i = 0; i < 4; ++i) {
         float x = i * 210.0f;
@@ -595,6 +608,17 @@ void WreckageMacView::drawTabs(void* ctxV, const ThemePalette& th) {
         cgStrokeRect(ctx, x, 68, 210, 38, th.border, 1.5f);
         drawText(tabNames[i], x, 68, 210, 38, active ? contrastTextMac(th.border) : th.textPrimary, 12.2f, true, 1);
     }
+#else
+    if (activeTab_ == 0) activeTab_ = 1;
+    const char* tabNames[3] = { "STAGE & MIX", "PERFORM", "MASTER FX" };
+    for (int i = 0; i < 3; ++i) {
+        float x = i * 280.0f;
+        bool active = ((i + 1) == activeTab_);
+        cgFillRect(ctx, x, 68, 280, 38, active ? th.border : th.headerBg);
+        cgStrokeRect(ctx, x, 68, 280, 38, th.border, 1.5f);
+        drawText(tabNames[i], x, 68, 280, 38, active ? contrastTextMac(th.border) : th.textPrimary, 12.2f, true, 1);
+    }
+#endif
 }
 
 void WreckageMacView::drawSourceTab(void* ctxV, const ThemePalette& th) {
@@ -1680,8 +1704,13 @@ void WreckageMacView::drawSettingsOverlay(void* ctxV, const ThemePalette& th) {
     drawText("WRECKAGE SETTINGS", 160, 130, 480, 28, th.textPrimary, 12.5f, true, 0);
     drawText("[ X ]", 644, 130, 44, 28, th.accent, 13.0f, true, 1);
 
-    drawText("1. UI THEME", 160, 168, 520, 20, th.textMuted, 10.0f, true, 0);
+    drawText("1. UI THEME", 160, 168, 400, 20, th.textMuted, 10.0f, true, 0);
     int curTh = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamThemeIndex) * 9.0)), 0, 9);
+    int defTh = controller_->defaultThemeIndex();
+    cgFillRect(ctx, 564, 166, 116, 22, curTh == defTh ? th.headerBg : th.accent);
+    cgStrokeRect(ctx, 564, 166, 116, 22, th.border, 1.1f);
+    drawText(curTh == defTh ? "DEFAULT SAVED" : "SET DEFAULT", 564, 166, 116, 22, curTh == defTh ? th.textMuted : 0xFFFFFFu, 8.2f, true, 1);
+
     for (int t = 0; t < kNumThemes; ++t) {
         int col = t % 2, row = t / 2;
         float bx = 160.0f + col * 264.0f;
@@ -1689,17 +1718,24 @@ void WreckageMacView::drawSettingsOverlay(void* ctxV, const ThemePalette& th) {
         bool active = (t == curTh);
         cgFillRect(ctx, bx, by, 252, 32, active ? th.border : th.bg);
         cgStrokeRect(ctx, bx, by, 252, 32, th.border, 1.2f);
-        drawText(kThemes[t].name, bx + 10, by, 232, 32, active ? contrastTextMac(th.border) : th.textPrimary, 10.5f, true, 0);
+        std::string tLbl = std::string(kThemes[t].name) + (t == defTh ? "  [DEF]" : "");
+        drawText(tLbl.c_str(), bx + 10, by, 232, 32, active ? contrastTextMac(th.border) : th.textPrimary, 10.2f, true, 0);
     }
 
-    drawText("2. WINDOW ZOOM", 160, 396, 520, 20, th.textMuted, 10.0f, true, 0);
+    drawText("2. WINDOW ZOOM", 160, 396, 400, 20, th.textMuted, 10.0f, true, 0);
     int zIdx = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamUiZoom) * 2.0)), 0, 2);
-    const char* zLabels[3] = { "50% (COMPACT)", "75% (LAPTOP)", "100% (FULL)" };
+    int defZ = controller_->defaultZoomIndex();
+    cgFillRect(ctx, 564, 394, 116, 22, zIdx == defZ ? th.headerBg : th.accent);
+    cgStrokeRect(ctx, 564, 394, 116, 22, th.border, 1.1f);
+    drawText(zIdx == defZ ? "DEFAULT SAVED" : "SET DEFAULT", 564, 394, 116, 22, zIdx == defZ ? th.textMuted : 0xFFFFFFu, 8.2f, true, 1);
+
+    const char* zLabels[3] = { "75%", "100%", "125%" };
     for (int z = 0; z < 3; ++z) {
         float bx = 160.0f + z * 176.0f;
         cgFillRect(ctx, bx, 422, 168, 34, z == zIdx ? th.border : th.bg);
         cgStrokeRect(ctx, bx, 422, 168, 34, th.border, 1.2f);
-        drawText(zLabels[z], bx, 422, 168, 34, z == zIdx ? contrastTextMac(th.border) : th.textPrimary, 10.5f, true, 1);
+        std::string zLbl = std::string(zLabels[z]) + (z == defZ ? "  [DEF]" : "");
+        drawText(zLbl.c_str(), bx, 422, 168, 34, z == zIdx ? contrastTextMac(th.border) : th.textPrimary, 10.5f, true, 1);
     }
 
     drawText("3. VELOCITY CURVE & LIBRARY", 160, 474, 520, 20, th.textMuted, 10.0f, true, 0);
@@ -1722,7 +1758,7 @@ void WreckageMacView::drawSettingsOverlay(void* ctxV, const ThemePalette& th) {
 void WreckageMacView::startInlineRename() {
     if (!nsViewRef_ || renameFieldRef_) return;
     renamingSlot_ = selectedSlot_;
-    NoiseMu6ixWreckageCocoaView_v115* view = (__bridge NoiseMu6ixWreckageCocoaView_v115*)nsViewRef_;
+    NoiseMu6ixWreckageCocoaView_v116* view = (__bridge NoiseMu6ixWreckageCocoaView_v116*)nsViewRef_;
 
     NSRect frame = NSMakeRect(36.0 * uiScale_, 440.0 * uiScale_, 356.0 * uiScale_, 30.0 * uiScale_);
     NSTextField* tf = [[NSTextField alloc] initWithFrame:frame];
@@ -1733,7 +1769,7 @@ void WreckageMacView::startInlineRename() {
     NSString* cur = [NSString stringWithUTF8String:controller_->slotMirror(renamingSlot_).name.c_str()];
     if (cur) tf.stringValue = cur;
 
-    NoiseMu6ixWreckageRenameDelegate_v115* del = [[NoiseMu6ixWreckageRenameDelegate_v115 alloc] initWithOwner:this];
+    NoiseMu6ixWreckageRenameDelegate_v116* del = [[NoiseMu6ixWreckageRenameDelegate_v116 alloc] initWithOwner:this];
     tf.delegate = del;
     [view addSubview:tf];
     renameFieldRef_ = (__bridge_retained void*)tf;
@@ -1749,7 +1785,7 @@ void WreckageMacView::commitInlineRename() {
     NSTextField* tf = (__bridge_transfer NSTextField*)renameFieldRef_;
     renameFieldRef_ = nullptr;
     if (renameDelegateRef_) {
-        NoiseMu6ixWreckageRenameDelegate_v115* del = (__bridge_transfer NoiseMu6ixWreckageRenameDelegate_v115*)renameDelegateRef_;
+        NoiseMu6ixWreckageRenameDelegate_v116* del = (__bridge_transfer NoiseMu6ixWreckageRenameDelegate_v116*)renameDelegateRef_;
         renameDelegateRef_ = nullptr;
         [del detachCppOwner];
         tf.delegate = nil;
@@ -1773,7 +1809,7 @@ void WreckageMacView::cancelInlineRename() {
     NSTextField* tf = (__bridge_transfer NSTextField*)renameFieldRef_;
     renameFieldRef_ = nullptr;
     if (renameDelegateRef_) {
-        NoiseMu6ixWreckageRenameDelegate_v115* del = (__bridge_transfer NoiseMu6ixWreckageRenameDelegate_v115*)renameDelegateRef_;
+        NoiseMu6ixWreckageRenameDelegate_v116* del = (__bridge_transfer NoiseMu6ixWreckageRenameDelegate_v116*)renameDelegateRef_;
         renameDelegateRef_ = nullptr;
         [del detachCppOwner];
         tf.delegate = nil;
@@ -1787,8 +1823,8 @@ void WreckageMacView::cancelInlineRename() {
 void WreckageMacView::applyZoomIndex(int idx) {
     idx = std::clamp(idx, 0, 2);
     controller_->uiSetParam(kParamUiZoom, idx * 0.5);
-    uiScale_ = (idx == 0) ? 0.50f : ((idx == 1) ? 0.75f : 1.00f);
-    int px = static_cast<int>(std::round(kBaseUiSize * uiScale_));
+    int px = zoomIndexToPixelsMac(idx);
+    uiScale_ = static_cast<float>(px) / static_cast<float>(kBaseUiSize);
     ViewRect newRect(0, 0, px, px);
     if (plugFrame) plugFrame->resizeView(this, &newRect);
     else onSize(&newRect);
@@ -1844,7 +1880,7 @@ void WreckageMacView::openExportNm6Dialog(bool forceSaveAs) {
         return;
     }
     NSSavePanel* panel = [NSSavePanel savePanel];
-    panel.nameFieldStringValue = @"MyKit.nm6";
+    panel.nameFieldStringValue = @"MyKit.rkg";
     panel.allowsOtherFileTypes = YES;
 
     if ([panel runModal] == NSModalResponseOK && panel.URL) {
@@ -1852,8 +1888,8 @@ void WreckageMacView::openExportNm6Dialog(bool forceSaveAs) {
         if (p && p[0]) {
             std::string u8(p);
             std::filesystem::path fp = std::filesystem::u8path(u8);
-            if (!hasExtCIMac(fp, ".nm6")) {
-                u8 += ".nm6";
+            if (!hasExtCIMac(fp, ".rkg")) {
+                u8 += ".rkg";
                 fp = std::filesystem::u8path(u8);
             }
             controller_->uiExportNm6File(utf8ToWideMac(u8));
@@ -1871,7 +1907,7 @@ void WreckageMacView::drawPresetDropdown(void* ctxV, const ThemePalette& th) {
     int numCats = static_cast<int>(browserCategories_.size());
     int visibleCats = std::min(12, std::max(1, numCats));
     float menuX = 272.0f, menuY = 58.0f, menuW = 230.0f, rowH = 26.0f;
-    float menuH = visibleCats * rowH + 64.0f;
+    float menuH = visibleCats * rowH + (WRECKAGE_CREATOR ? 64.0f : 38.0f);
 
     cgFillRect(ctx, menuX, menuY, menuW, menuH, th.panelBg);
     cgStrokeRect(ctx, menuX, menuY, menuW, menuH, th.border, 1.8f);
@@ -1898,17 +1934,21 @@ void WreckageMacView::drawPresetDropdown(void* ctxV, const ThemePalette& th) {
 
     float footY = menuY + visibleCats * rowH + 6.0f;
     cgDrawLine(ctx, menuX + 6, footY - 3, menuX + menuW - 6, footY - 3, th.border, 1.0f, 0.5f);
-
+#if WRECKAGE_CREATOR
     cgFillRect(ctx, menuX + 4, footY, menuW - 8, 25, th.headerBg);
     drawText("WRECKAGE - Init (Reset Kit)", menuX + 10, footY, menuW - 20, 25, th.textPrimary, 9.2f, true, 0);
 
     cgFillRect(ctx, menuX + 4, footY + 29, menuW - 8, 25, th.border);
     drawText("Set Root Library Folder...", menuX + 10, footY + 29, menuW - 20, 25, contrastTextMac(th.border), 9.2f, true, 1);
+#else
+    cgFillRect(ctx, menuX + 4, footY, menuW - 8, 28, th.border);
+    drawText("Set Root Library Folder...", menuX + 10, footY, menuW - 20, 28, contrastTextMac(th.border), 9.2f, true, 1);
+#endif
 
     if (numCats > 0 && !browserItems_.empty()) {
         int numItems = static_cast<int>(browserItems_.size());
         int visItems = std::min(16, numItems);
-        float subX = menuX + menuW, subY = menuY, subW = 282.0f, subH = visItems * rowH + 6.0f;
+        float subX = menuX + menuW, subY = menuY, subW = 230.0f, subH = visItems * rowH + 6.0f;
 
         cgFillRect(ctx, subX, subY, subW, subH, th.panelBg);
         cgStrokeRect(ctx, subX, subY, subW, subH, th.border, 1.8f);
@@ -1968,9 +2008,14 @@ void WreckageMacView::rescanCategoryItems(int catIdx) {
             if (!isCurrentSelf) {
                 subDirs.emplace_back(entry.path().filename().u8string(), entry.path().u8string());
             }
-        } else if (hasExtCIMac(entry.path(), ".nm6") || hasExtCIMac(entry.path(), ".wav")) {
+        } else if (isPresetExtMac(entry.path())) {
+            files.emplace_back(entry.path().stem().u8string(), entry.path().u8string());
+        }
+#if WRECKAGE_CREATOR
+        else if (hasExtCIMac(entry.path(), ".wav")) {
             files.emplace_back(entry.path().filename().u8string(), entry.path().u8string());
         }
+#endif
     }
     std::sort(subDirs.begin(), subDirs.end());
     std::sort(files.begin(), files.end());
@@ -2013,9 +2058,14 @@ void WreckageMacView::rescanRootDirectory() {
     for (const auto& entry : std::filesystem::directory_iterator(curPath, ec)) {
         if (entry.is_directory()) {
             subDirs.emplace_back(entry.path().filename().u8string(), entry.path().u8string());
-        } else if (hasExtCIMac(entry.path(), ".nm6") || hasExtCIMac(entry.path(), ".wav")) {
+        } else if (isPresetExtMac(entry.path())) {
             hasDirectFiles = true;
         }
+#if WRECKAGE_CREATOR
+        else if (hasExtCIMac(entry.path(), ".wav")) {
+            hasDirectFiles = true;
+        }
+#endif
     }
     std::sort(subDirs.begin(), subDirs.end());
 
@@ -2049,7 +2099,7 @@ void WreckageMacView::stepPreset(int delta) {
     std::filesystem::path root = std::filesystem::u8path(rootU8);
     for (auto it = std::filesystem::recursive_directory_iterator(root, std::filesystem::directory_options::skip_permission_denied, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        if (!it->is_directory(ec) && hasExtCIMac(it->path(), ".nm6")) {
+        if (!it->is_directory(ec) && isPresetExtMac(it->path())) {
             nm6Files.push_back(it->path());
         }
     }
@@ -2097,14 +2147,17 @@ void WreckageMacView::onDropFilePaths(const std::vector<std::string>& pathsUtf8,
     int wavLoadedCount = 0;
     for (const auto& pU8 : pathsUtf8) {
         std::filesystem::path fp = std::filesystem::u8path(pU8);
-        if (hasExtCIMac(fp, ".nm6")) {
+        if (isPresetExtMac(fp)) {
             controller_->uiLoadNm6File(utf8ToWideMac(pU8));
             controller_->activePresetName() = fp.stem().u8string();
             break;
-        } else if (hasExtCIMac(fp, ".wav")) {
+        }
+#if WRECKAGE_CREATOR
+        else if (hasExtCIMac(fp, ".wav")) {
             controller_->uiLoadWavFile(targetSlot, utf8ToWideMac(pU8), 0);
             ++wavLoadedCount;
         }
+#endif
     }
     if (wavLoadedCount > 0) {
         selectedVelLayer_ = 0;
@@ -2132,7 +2185,7 @@ void WreckageMacView::onMouseHover(float lx, float ly) {
             }
             changed = true;
         }
-    } else if (lx >= menuX + menuW && lx <= menuX + menuW + 282.0f && ly >= menuY + 3) {
+    } else if (lx >= menuX + menuW && lx <= menuX + menuW + 230.0f && ly >= menuY + 3) {
         int numItems = static_cast<int>(browserItems_.size());
         int visItems = std::min(16, numItems);
         if (ly <= menuY + 3 + visItems * rowH) {
@@ -2243,10 +2296,16 @@ void WreckageMacView::onMouseDown(float lx, float ly) {
         if (lx < 140 || lx > 700 || ly < 120 || ly > 610 || (lx > 635 && ly < 162)) {
             settingsOpen_ = false; requestRepaint(); return;
         }
-        if (ly >= 194 && ly <= 384 && lx >= 160 && lx <= 680) {
+        if (ly >= 166 && ly <= 188 && lx >= 564 && lx <= 680) {
+            int curTh = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamThemeIndex) * 9.0)), 0, 9);
+            controller_->uiSetDefaultTheme(curTh);
+        } else if (ly >= 194 && ly <= 384 && lx >= 160 && lx <= 680) {
             int col = std::clamp(static_cast<int>((lx - 160.0f) / 264.0f), 0, 1);
             int row = std::clamp(static_cast<int>((ly - 194.0f) / 38.0f), 0, 4);
             controller_->uiSetParam(kParamThemeIndex, (row * 2 + col) / 9.0);
+        } else if (ly >= 394 && ly <= 416 && lx >= 564 && lx <= 680) {
+            int curZ = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamUiZoom) * 2.0)), 0, 2);
+            controller_->uiSetDefaultZoom(curZ);
         } else if (ly >= 422 && ly <= 456 && lx >= 160 && lx <= 680) {
             applyZoomIndex(std::clamp(static_cast<int>((lx - 160.0f) / 176.0f), 0, 2));
         } else if (ly >= 500 && ly <= 534 && lx >= 160 && lx <= 680) {
@@ -2263,16 +2322,27 @@ void WreckageMacView::onMouseDown(float lx, float ly) {
         int visibleCats = std::min(12, std::max(1, numCats));
         float menuX = 272.0f, menuY = 58.0f, menuW = 230.0f, rowH = 26.0f;
         float footY = menuY + visibleCats * rowH + 6.0f;
-        float menuH = visibleCats * rowH + 64.0f;
+        float menuH = visibleCats * rowH + (WRECKAGE_CREATOR ? 64.0f : 38.0f);
 
         if (lx >= menuX && lx <= menuX + menuW && ly >= menuY && ly <= menuY + menuH) {
+            bool handledFooter = false;
+#if WRECKAGE_CREATOR
             if (ly >= footY && ly <= footY + 25) {
                 controller_->uiResetKit();
                 selectedRR_ = 0;
                 browserOpen_ = false;
+                handledFooter = true;
             } else if (ly >= footY + 29 && ly <= footY + 54) {
                 openRootFolderDialog();
-            } else if (numCats > 0 && ly >= menuY + 2 && ly <= menuY + 2 + visibleCats * rowH) {
+                handledFooter = true;
+            }
+#else
+            if (ly >= footY && ly <= footY + 28) {
+                openRootFolderDialog();
+                handledFooter = true;
+            }
+#endif
+            if (!handledFooter && numCats > 0 && ly >= menuY + 2 && ly <= menuY + 2 + visibleCats * rowH) {
                 int idx = browserCatScroll_ + static_cast<int>((ly - (menuY + 2.0f)) / rowH);
                 if (idx >= 0 && idx < numCats) {
                     if (browserCategories_[static_cast<size_t>(idx)] == "<- BACK") {
@@ -2295,7 +2365,7 @@ void WreckageMacView::onMouseDown(float lx, float ly) {
         if (numCats > 0 && !browserItems_.empty()) {
             int numItems = static_cast<int>(browserItems_.size());
             int visItems = std::min(16, numItems);
-            float subX = menuX + menuW, subY = menuY, subW = 282.0f, subH = visItems * rowH + 6.0f;
+            float subX = menuX + menuW, subY = menuY, subW = 230.0f, subH = visItems * rowH + 6.0f;
             if (lx >= subX && lx <= subX + subW && ly >= subY && ly <= subY + subH) {
                 int idx = browserItemScroll_ + static_cast<int>((ly - (subY + 3.0f)) / rowH);
                 if (idx >= 0 && idx < numItems && idx < static_cast<int>(browserItemPaths_.size())) {
@@ -2304,7 +2374,7 @@ void WreckageMacView::onMouseDown(float lx, float ly) {
                         rescanRootDirectory();
                     } else {
                         std::filesystem::path base = std::filesystem::u8path(browserItemPaths_[static_cast<size_t>(idx)]);
-                        if (hasExtCIMac(base, ".nm6")) {
+                        if (isPresetExtMac(base)) {
                             controller_->uiLoadNm6File(utf8ToWideMac(base.u8string()));
                             controller_->activePresetName() = base.stem().u8string();
                             browserOpen_ = false;
@@ -2330,7 +2400,9 @@ void WreckageMacView::onMouseDown(float lx, float ly) {
         if (lx >= 272 && lx < 486) { rescanRootDirectory(); browserOpen_ = true; requestRepaint(); return; }
         if (lx >= 486 && lx < 508) { stepPreset(-1); return; }
         if (lx >= 508 && lx <= 530) { stepPreset(1); return; }
+        #if WRECKAGE_CREATOR
         if (lx >= 536 && lx <= 576) { openExportNm6Dialog(false); return; }
+#endif
         if (lx >= 580 && lx <= 612) {
             bool cur = controller_->getParamNormalized(kParamLockFx) >= 0.5;
             controller_->uiSetParam(kParamLockFx, cur ? 0.0 : 1.0);
@@ -2343,7 +2415,11 @@ void WreckageMacView::onMouseDown(float lx, float ly) {
     }
 
     if (ly >= 68 && ly < 106) {
+#if WRECKAGE_CREATOR
         activeTab_ = std::clamp(static_cast<int>(lx / 210.0f), 0, 3);
+#else
+        activeTab_ = 1 + std::clamp(static_cast<int>(lx / 280.0f), 0, 2);
+#endif
         requestRepaint();
         return;
     }
@@ -2521,13 +2597,23 @@ void WreckageMacView::onMouseDown(float lx, float ly) {
                 };
                 int hitSlot = -1;
                 float bestDist2 = 24.0f * 24.0f;
-                for (int i = 0; i < 12; ++i) {
-                    int sIdx = activeBank_ * 12 + i;
-                    const auto& sl = controller_->slotMirror(sIdx);
-                    if (!sl.hasAnySample()) continue;
-                    float px, py; stageToScreen(sl.stageX, sl.stageY, px, py);
-                    float d2 = (px - lx) * (px - lx) + (py - ly) * (py - ly);
-                    if (d2 <= bestDist2) { bestDist2 = d2; hitSlot = sIdx; }
+                if (selectedSlot_ >= activeBank_ * 12 && selectedSlot_ < (activeBank_ + 1) * 12) {
+                    const auto& selSl = controller_->slotMirror(selectedSlot_);
+                    if (selSl.hasAnySample()) {
+                        float spx, spy; stageToScreen(selSl.stageX, selSl.stageY, spx, spy);
+                        float sd2 = (spx - lx) * (spx - lx) + (spy - ly) * (spy - ly);
+                        if (sd2 <= bestDist2) { hitSlot = selectedSlot_; bestDist2 = sd2; }
+                    }
+                }
+                if (hitSlot < 0) {
+                    for (int i = 0; i < 12; ++i) {
+                        int sIdx = activeBank_ * 12 + i;
+                        const auto& sl = controller_->slotMirror(sIdx);
+                        if (!sl.hasAnySample()) continue;
+                        float px, py; stageToScreen(sl.stageX, sl.stageY, px, py);
+                        float d2 = (px - lx) * (px - lx) + (py - ly) * (py - ly);
+                        if (d2 < bestDist2) { bestDist2 = d2; hitSlot = sIdx; }
+                    }
                 }
                 if (hitSlot >= 0) {
                     selectedSlot_ = hitSlot;

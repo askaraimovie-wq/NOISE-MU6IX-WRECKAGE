@@ -121,9 +121,11 @@ void WreckageController::loadGlobalConfig() {
             rootLibraryDir_ = utf8ToWide(v);
         } else if (k == "themeIndex") {
             int th = std::clamp(std::atoi(v.c_str()), 0, kNumThemes - 1);
+            defaultThemeIndex_ = th;
             setParamNormalized(kParamThemeIndex, th / 9.0);
-        } else if (k == "zoomIndex") {
+        } else if (k == "zoomIndexV2") {
             int z = std::clamp(std::atoi(v.c_str()), 0, 2);
+            defaultZoomIndex_ = z;
             setParamNormalized(kParamUiZoom, z * 0.5);
         }
     }
@@ -139,11 +141,9 @@ void WreckageController::saveGlobalConfig() {
     {
         std::ofstream f(tmpPath, std::ios::binary | std::ios::trunc);
         if (!f.is_open()) return;
-        int th = std::clamp(static_cast<int>(std::round(getParamNormalized(kParamThemeIndex) * 9.0)), 0, kNumThemes - 1);
-        int z  = std::clamp(static_cast<int>(std::round(getParamNormalized(kParamUiZoom) * 2.0)), 0, 2);
         f << "rootLibraryDir=" << wideToUtf8(rootLibraryDir_) << "\n";
-        f << "themeIndex=" << th << "\n";
-        f << "zoomIndex=" << z << "\n";
+        f << "themeIndex=" << std::clamp(defaultThemeIndex_, 0, kNumThemes - 1) << "\n";
+        f << "zoomIndexV2=" << std::clamp(defaultZoomIndex_, 0, 2) << "\n";
         f.flush();
         if (!f.good()) return;
     }
@@ -239,7 +239,7 @@ tresult PLUGIN_API WreckageController::initialize(FUnknown* context) {
     addRange(kParamPunishMode,   STR16("PUNISH Mode"),   0.5, 2);
 
     addRange(kParamThemeIndex, STR16("UI Theme"), 0.0, 9);
-    addRange(kParamUiZoom,     STR16("UI Zoom"),  1.0, 2);
+    addRange(kParamUiZoom,     STR16("UI Zoom"),  0.5, 2);
 
     addRange(kParamMidiModWheel,   STR16("ModWheel CC1"),   0.85);
     addRange(kParamMidiExpression, STR16("Expression CC11"),1.00);
@@ -268,7 +268,7 @@ tresult PLUGIN_API WreckageController::setComponentState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer s(state, kLittleEndian);
     int32 ver = 0;
-    if (!s.readInt32(ver) || (ver < 6 || ver > 11)) return kResultFalse;
+    if (!s.readInt32(ver) || (ver < 6 || ver > 12)) return kResultFalse;
 
     float f = 0.0f; int8 b = 0; int32 iv = 0;
     for (int i = 0; i < 4; ++i) {
@@ -406,6 +406,8 @@ tresult PLUGIN_API WreckageController::notify(IMessage* message) {
         if (attrs->getFloat("decayNorm", dn) == kResultOk) m.decay = static_cast<float>(dn);
         if (attrs->getFloat("releaseNorm", rn) == kResultOk) m.release = static_cast<float>(rn);
         if (attrs->getInt("chokeGroup", cg) == kResultOk) m.chokeGroup = std::clamp<int>(static_cast<int>(cg), 0, 4);
+        int64 lk = -1;
+        if (attrs->getInt("linkedSrc", lk) == kResultOk) m.linkedSourceSlot = static_cast<int>(lk);
         m.activeVelLayers = std::clamp(static_cast<int>(avl), 1, kMaxVelLayers);
         m.hasCustomColor = (col != 0);
         m.keyColor = static_cast<uint32_t>(col);
@@ -612,9 +614,7 @@ void WreckageController::uiSetParam(ParamID id, double normVal, bool beginEnd) {
     setParamNormalized(id, normVal);
     performEdit(id, normVal);
     if (beginEnd) endEdit(id);
-    if (id == kParamThemeIndex || id == kParamUiZoom) {
-        saveGlobalConfig();
-    }
+    // Theme & Zoom defaults are saved explicitly via SET DEF buttons
     ++uiDirtySeq_;
 }
 
@@ -658,6 +658,35 @@ void WreckageController::uiClearSlot(int slotIdx) {
         msg->getAttributes()->setInt("slot", slotIdx);
         sendMessage(msg); msg->release();
     }
+}
+
+void WreckageController::uiLinkSlot(int targetSlot, int sourceSlot) {
+    if (auto* msg = allocateMessage()) {
+        msg->setMessageID("LinkSlot");
+        msg->getAttributes()->setInt("slot", targetSlot);
+        msg->getAttributes()->setInt("srcSlot", sourceSlot);
+        sendMessage(msg); msg->release();
+    }
+}
+
+void WreckageController::uiUnlinkSlot(int targetSlot) {
+    if (auto* msg = allocateMessage()) {
+        msg->setMessageID("UnlinkSlot");
+        msg->getAttributes()->setInt("slot", targetSlot);
+        sendMessage(msg); msg->release();
+    }
+}
+
+void WreckageController::uiSetDefaultTheme(int themeIdx) {
+    defaultThemeIndex_ = std::clamp(themeIdx, 0, kNumThemes - 1);
+    saveGlobalConfig();
+    ++uiDirtySeq_;
+}
+
+void WreckageController::uiSetDefaultZoom(int zoomIdx) {
+    defaultZoomIndex_ = std::clamp(zoomIdx, 0, 2);
+    saveGlobalConfig();
+    ++uiDirtySeq_;
 }
 
 void WreckageController::uiDeleteWaveItem(int slotIdx, int velLayerIdx, int rrIdx) {

@@ -18,7 +18,23 @@ using namespace Steinberg::Vst;
 
 namespace NoiseMu6ix {
 
-static const wchar_t* kWndClassName = L"NoiseMu6ixWreckageD2DViewClass_v115";
+#if WRECKAGE_CREATOR
+static const wchar_t* kWndClassName = L"NoiseMu6ixWreckageD2DViewClass_v116_Creator";
+#else
+static const wchar_t* kWndClassName = L"NoiseMu6ixWreckageD2DViewClass_v116_Player";
+#endif
+
+static int zoomIndexToPixels(int zIdx) {
+    if (zIdx <= 0) return 540; // 75%
+    if (zIdx == 1) return 720; // 100% (Default)
+    return 900;                // 125%
+}
+
+static bool isPresetExtW(const std::filesystem::path& p) {
+    std::wstring ext = p.extension().wstring();
+    for (auto& ch : ext) ch = static_cast<wchar_t>(towlower(ch));
+    return ext == L".rkg" || ext == L".nm6";
+}
 
 class WreckageOleDropTarget : public IDropTarget {
 public:
@@ -185,12 +201,12 @@ static uint32_t contrastText(uint32_t bgRgb) {
 
 WreckageWinView::WreckageWinView(WreckageController* controller)
     : CPluginView(nullptr), controller_(controller) {
-    int zIdx = 2;
+    int zIdx = 1;
     if (controller_) {
         zIdx = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamUiZoom) * 2.0)), 0, 2);
     }
-    uiScale_ = (zIdx == 0) ? 0.50f : ((zIdx == 1) ? 0.75f : 1.00f);
-    int px = static_cast<int>(std::round(kBaseUiSize * uiScale_));
+    int px = zoomIndexToPixels(zIdx);
+    uiScale_ = static_cast<float>(px) / static_cast<float>(kBaseUiSize);
     ViewRect r(0, 0, px, px);
     setRect(r);
 }
@@ -457,7 +473,8 @@ void WreckageWinView::drawHeader(const ThemePalette& th) {
     drawText(L"<", 486, 12, 22, 44, th.textPrimary, 12.0f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
     drawText(L">", 508, 12, 22, 44, th.textPrimary, 12.0f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    // Save Icon (536..576)
+#if WRECKAGE_CREATOR
+    // Save Icon (536..576) - Creator Edition only
     bool savedFlash = controller_->saveFlashTicks() > 0;
     brush_->SetColor(toD2D(savedFlash ? 0x28CD41 : th.panelBg));
     rt_->FillRectangle(D2D1::RectF(536, 12, 576, 56), brush_);
@@ -468,6 +485,7 @@ void WreckageWinView::drawHeader(const ThemePalette& th) {
     rt_->DrawRectangle(D2D1::RectF(546, 22, 566, 46), brush_, 1.8f);
     rt_->FillRectangle(D2D1::RectF(550, 22, 561, 30), brush_);
     rt_->DrawRectangle(D2D1::RectF(550, 35, 562, 46), brush_, 1.3f);
+#endif
 
     // LOCK FX Button (580..612)
     bool fxLocked = controller_->getParamNormalized(kParamLockFx) >= 0.5;
@@ -517,6 +535,7 @@ void WreckageWinView::drawHeader(const ThemePalette& th) {
 }
 
 void WreckageWinView::drawTabs(const ThemePalette& th) {
+#if WRECKAGE_CREATOR
     const wchar_t* tabNames[4] = { L"SOURCE", L"STAGE & MIX", L"PERFORM", L"MASTER FX" };
     for (int i = 0; i < 4; ++i) {
         float x = i * 210.0f;
@@ -527,6 +546,19 @@ void WreckageWinView::drawTabs(const ThemePalette& th) {
         rt_->DrawRectangle(D2D1::RectF(x, 68, x + 210, 106), brush_, 1.5f);
         drawText(tabNames[i], x, 68, 210, 38, active ? contrastText(th.border) : th.textPrimary, 12.2f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
+#else
+    if (activeTab_ == 0) activeTab_ = 1;
+    const wchar_t* tabNames[3] = { L"STAGE & MIX", L"PERFORM", L"MASTER FX" };
+    for (int i = 0; i < 3; ++i) {
+        float x = i * 280.0f;
+        bool active = ((i + 1) == activeTab_);
+        brush_->SetColor(toD2D(active ? th.border : th.headerBg));
+        rt_->FillRectangle(D2D1::RectF(x, 68, x + 280, 106), brush_);
+        brush_->SetColor(toD2D(th.border));
+        rt_->DrawRectangle(D2D1::RectF(x, 68, x + 280, 106), brush_, 1.5f);
+        drawText(tabNames[i], x, 68, 280, 38, active ? contrastText(th.border) : th.textPrimary, 12.2f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+#endif
 }
 
 void WreckageWinView::drawSourceTab(const ThemePalette& th) {
@@ -548,7 +580,7 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
         drawText(banks[b], bx, 150, 120, 26, b == activeBank_ ? contrastText(th.border) : th.textPrimary, 9.5f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
-    float pmX = 26.0f, pmY = 184.0f, pmW = 376.0f, pmH = 372.0f;
+    float pmX = 26.0f, pmY = 184.0f, pmW = 376.0f, pmH = 336.0f;
     float wKeyW = pmW / 7.0f;
     static const int kWhiteSemis[7] = { 0, 2, 4, 5, 7, 9, 11 };
     static const int kBlackSemis[5] = { 1, 3, 6, 8, 10 };
@@ -572,7 +604,12 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
         std::wstring lbl = midiNoteName(sl.midiNote) + L"\n" + (hasSamp ? toWide(sl.name) : L"EMPTY");
         drawText(lbl.c_str(), kx + 2, pmY + pmH * 0.54f, wKeyW - 4, pmH * 0.34f, txtCol, 8.8f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-        if (hasSamp && sl.loopMode != LoopMode::Off) {
+        if (sl.linkedSourceSlot >= 0 && sl.linkedSourceSlot < kTotalSlots) {
+            std::wstring lkLbl = L"->" + midiNoteName(controller_->slotMirror(sl.linkedSourceSlot).midiNote);
+            brush_->SetColor(toD2D(th.accent, 0.90f));
+            rt_->FillRectangle(D2D1::RectF(kx + 4, pmY + pmH - 24, kx + wKeyW - 4, pmY + pmH - 8), brush_);
+            drawText(lkLbl.c_str(), kx + 4, pmY + pmH - 24, wKeyW - 8, 16, 0xFFFFFFu, 7.2f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+        } else if (hasSamp && sl.loopMode != LoopMode::Off) {
             brush_->SetColor(toD2D(0x181C22u, 0.80f));
             rt_->FillRectangle(D2D1::RectF(kx + 7, pmY + pmH - 24, kx + wKeyW - 7, pmY + pmH - 8), brush_);
             drawText(L"LOOP", kx + 7, pmY + pmH - 24, wKeyW - 14, 16, 0xFFFFFFu, 7.2f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
@@ -603,8 +640,33 @@ void WreckageWinView::drawSourceTab(const ThemePalette& th) {
             brush_->SetColor(toD2D(th.accent));
             rt_->FillEllipse(D2D1::Ellipse(D2D1::Point2F(kx + bKeyW * 0.5f, pmY + bKeyH - 10.0f), 4.5f, 4.5f), brush_);
         }
-        std::wstring bLbl = midiNoteName(sl.midiNote) + (hasSamp ? (L"\n" + toWide(sl.name)) : L"");
+        std::wstring bLbl = midiNoteName(sl.midiNote) + (sl.linkedSourceSlot >= 0 ? (L"\n->" + midiNoteName(controller_->slotMirror(sl.linkedSourceSlot).midiNote)) : (hasSamp ? (L"\n" + toWide(sl.name)) : L""));
         drawText(bLbl.c_str(), kx + 1, pmY + 6.0f, bKeyW - 2, bKeyH - 18.0f, 0xFFFFFFu, 7.8f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+    }
+
+    // Key Link Bar (y:528..558) - 0 MB Extra RAM Sample Sharing!
+    {
+        const auto& curSl = controller_->slotMirror(selectedSlot_);
+        bool isSrc = (linkSourceSlot_ == selectedSlot_);
+        std::wstring srcTxt = (linkSourceSlot_ >= 0)
+            ? (L"SRC: " + midiNoteName(controller_->slotMirror(linkSourceSlot_).midiNote) + (isSrc ? L" (ACTIVE)" : L""))
+            : (L"SET SRC (" + midiNoteName(curSl.midiNote) + L")");
+        brush_->SetColor(toD2D(isSrc ? th.accent : th.headerBg));
+        rt_->FillRectangle(D2D1::RectF(26, 528, 210, 558), brush_);
+        brush_->SetColor(toD2D(th.border));
+        rt_->DrawRectangle(D2D1::RectF(26, 528, 210, 558), brush_, 1.2f);
+        drawText(srcTxt.c_str(), 26, 528, 184, 30, isSrc ? 0xFFFFFFu : th.textPrimary, 8.8f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+        bool isLinked = (curSl.linkedSourceSlot >= 0);
+        bool canLink = (!isLinked && linkSourceSlot_ >= 0 && linkSourceSlot_ != selectedSlot_);
+        std::wstring lnkTxt = isLinked
+            ? (L"UNLINK (" + midiNoteName(controller_->slotMirror(curSl.linkedSourceSlot).midiNote) + L")")
+            : (canLink ? (L"LINK -> " + midiNoteName(controller_->slotMirror(linkSourceSlot_).midiNote)) : L"LINK KEY");
+        brush_->SetColor(toD2D(isLinked ? th.border : (canLink ? th.accent : th.headerBg)));
+        rt_->FillRectangle(D2D1::RectF(218, 528, 402, 558), brush_);
+        brush_->SetColor(toD2D(th.border));
+        rt_->DrawRectangle(D2D1::RectF(218, 528, 402, 558), brush_, 1.2f);
+        drawText(lnkTxt.c_str(), 218, 528, 184, 30, (isLinked || canLink) ? 0xFFFFFFu : th.textMuted, 8.8f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
     auto drawBottomBtn = [&](float x, float w, const wchar_t* label, bool primary) {
@@ -1805,8 +1867,15 @@ void WreckageWinView::drawSettingsOverlay(const ThemePalette& th) {
     drawText(L"WRECKAGE SETTINGS", 160, 130, 480, 28, th.textPrimary, 12.5f, true);
     drawText(L"[ X ]", 644, 130, 44, 28, th.accent, 13.0f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
 
-    drawText(L"1. UI THEME", 160, 168, 520, 20, th.textMuted, 10.0f, true);
+    drawText(L"1. UI THEME", 160, 168, 400, 20, th.textMuted, 10.0f, true);
     int curTh = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamThemeIndex) * 9.0)), 0, 9);
+    int defTh = controller_->defaultThemeIndex();
+    brush_->SetColor(toD2D(curTh == defTh ? th.headerBg : th.accent));
+    rt_->FillRectangle(D2D1::RectF(564, 166, 680, 188), brush_);
+    brush_->SetColor(toD2D(th.border));
+    rt_->DrawRectangle(D2D1::RectF(564, 166, 680, 188), brush_, 1.1f);
+    drawText(curTh == defTh ? L"DEFAULT SAVED" : L"SET DEFAULT", 564, 166, 116, 22, curTh == defTh ? th.textMuted : 0xFFFFFFu, 8.2f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+
     for (int t = 0; t < kNumThemes; ++t) {
         int col = t % 2, row = t / 2;
         float bx = 160.0f + col * 264.0f;
@@ -1816,19 +1885,28 @@ void WreckageWinView::drawSettingsOverlay(const ThemePalette& th) {
         rt_->FillRectangle(D2D1::RectF(bx, by, bx + 252, by + 32), brush_);
         brush_->SetColor(toD2D(th.border));
         rt_->DrawRectangle(D2D1::RectF(bx, by, bx + 252, by + 32), brush_, 1.2f);
-        drawText(toWide(kThemes[t].name).c_str(), bx + 10, by, 232, 32, active ? contrastText(th.border) : th.textPrimary, 10.5f, true);
+        std::wstring tLbl = toWide(kThemes[t].name) + (t == defTh ? L"  [DEF]" : L"");
+        drawText(tLbl.c_str(), bx + 10, by, 232, 32, active ? contrastText(th.border) : th.textPrimary, 10.2f, true);
     }
 
-    drawText(L"2. WINDOW ZOOM", 160, 396, 520, 20, th.textMuted, 10.0f, true);
+    drawText(L"2. WINDOW ZOOM", 160, 396, 400, 20, th.textMuted, 10.0f, true);
     int zIdx = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamUiZoom) * 2.0)), 0, 2);
-    const wchar_t* zLabels[3] = { L"50% (COMPACT)", L"75% (LAPTOP)", L"100% (FULL)" };
+    int defZ = controller_->defaultZoomIndex();
+    brush_->SetColor(toD2D(zIdx == defZ ? th.headerBg : th.accent));
+    rt_->FillRectangle(D2D1::RectF(564, 394, 680, 416), brush_);
+    brush_->SetColor(toD2D(th.border));
+    rt_->DrawRectangle(D2D1::RectF(564, 394, 680, 416), brush_, 1.1f);
+    drawText(zIdx == defZ ? L"DEFAULT SAVED" : L"SET DEFAULT", 564, 394, 116, 22, zIdx == defZ ? th.textMuted : 0xFFFFFFu, 8.2f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+
+    const wchar_t* zLabels[3] = { L"75%", L"100%", L"125%" };
     for (int z = 0; z < 3; ++z) {
         float bx = 160.0f + z * 176.0f;
         brush_->SetColor(toD2D(z == zIdx ? th.border : th.bg));
         rt_->FillRectangle(D2D1::RectF(bx, 422, bx + 168, 456), brush_);
         brush_->SetColor(toD2D(th.border));
         rt_->DrawRectangle(D2D1::RectF(bx, 422, bx + 168, 456), brush_, 1.2f);
-        drawText(zLabels[z], bx, 422, 168, 34, z == zIdx ? contrastText(th.border) : th.textPrimary, 10.5f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+        std::wstring zLbl = std::wstring(zLabels[z]) + (z == defZ ? L"  [DEF]" : L"");
+        drawText(zLbl.c_str(), bx, 422, 168, 34, z == zIdx ? contrastText(th.border) : th.textPrimary, 10.5f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
     }
 
     drawText(L"3. VELOCITY CURVE & LIBRARY", 160, 474, 520, 20, th.textMuted, 10.0f, true);
@@ -1926,8 +2004,8 @@ void WreckageWinView::cancelInlineRename() {
 void WreckageWinView::applyZoomIndex(int idx) {
     idx = std::clamp(idx, 0, 2);
     controller_->uiSetParam(kParamUiZoom, idx * 0.5);
-    uiScale_ = (idx == 0) ? 0.50f : ((idx == 1) ? 0.75f : 1.00f);
-    int px = static_cast<int>(std::round(kBaseUiSize * uiScale_));
+    int px = zoomIndexToPixels(idx);
+    uiScale_ = static_cast<float>(px) / static_cast<float>(kBaseUiSize);
     ViewRect newRect(0, 0, px, px);
     if (plugFrame) plugFrame->resizeView(this, &newRect);
     else onSize(&newRect);
@@ -2009,9 +2087,9 @@ void WreckageWinView::openExportNm6Dialog(bool forceSaveAs) {
     ComApartmentGuard guard;
     IFileSaveDialog* dlg = nullptr;
     if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&dlg)))) {
-        COMDLG_FILTERSPEC spec[] = { { L"Noise Mu6ix Pack", L"*.nm6" } };
+        COMDLG_FILTERSPEC spec[] = { { L"WRECKAGE Pack", L"*.rkg" } };
         dlg->SetFileTypes(1, spec);
-        dlg->SetDefaultExtension(L"nm6");
+        dlg->SetDefaultExtension(L"rkg");
         if (SUCCEEDED(dlg->Show(hwnd_))) {
             IShellItem* item = nullptr;
             if (SUCCEEDED(dlg->GetResult(&item))) {
@@ -2037,7 +2115,7 @@ void WreckageWinView::drawPresetDropdown(const ThemePalette& th) {
     int visibleCats = std::min(12, std::max(1, numCats));
     float menuX = 272.0f, menuY = 58.0f, menuW = 230.0f;
     float rowH = 26.0f;
-    float menuH = visibleCats * rowH + 64.0f;
+    float menuH = visibleCats * rowH + (WRECKAGE_CREATOR ? 64.0f : 38.0f);
 
     brush_->SetColor(toD2D(th.panelBg));
     rt_->FillRectangle(D2D1::RectF(menuX, menuY, menuX + menuW, menuY + menuH), brush_);
@@ -2070,7 +2148,7 @@ void WreckageWinView::drawPresetDropdown(const ThemePalette& th) {
     float footY = menuY + visibleCats * rowH + 6.0f;
     brush_->SetColor(toD2D(th.border, 0.5f));
     rt_->DrawLine(D2D1::Point2F(menuX + 6, footY - 3), D2D1::Point2F(menuX + menuW - 6, footY - 3), brush_, 1.0f);
-
+#if WRECKAGE_CREATOR
     brush_->SetColor(toD2D(th.headerBg));
     rt_->FillRectangle(D2D1::RectF(menuX + 4, footY, menuX + menuW - 4, footY + 25), brush_);
     drawText(L"WRECKAGE - Init (Reset Kit)", menuX + 10, footY, menuW - 20, 25, th.textPrimary, 9.2f, true);
@@ -2078,6 +2156,11 @@ void WreckageWinView::drawPresetDropdown(const ThemePalette& th) {
     brush_->SetColor(toD2D(th.border));
     rt_->FillRectangle(D2D1::RectF(menuX + 4, footY + 29, menuX + menuW - 4, footY + 54), brush_);
     drawText(L"Set Root Library Folder...", menuX + 10, footY + 29, menuW - 20, 25, contrastText(th.border), 9.2f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+#else
+    brush_->SetColor(toD2D(th.border));
+    rt_->FillRectangle(D2D1::RectF(menuX + 4, footY, menuX + menuW - 4, footY + 28), brush_);
+    drawText(L"Set Root Library Folder...", menuX + 10, footY, menuW - 20, 28, contrastText(th.border), 9.2f, true, DWRITE_TEXT_ALIGNMENT_CENTER);
+#endif
 
     // Side Flyout Submenu (x:502..784) showing nested subfolders & .nm6 / .wav files
     if (numCats > 0 && !browserItems_.empty()) {
@@ -2085,7 +2168,7 @@ void WreckageWinView::drawPresetDropdown(const ThemePalette& th) {
         int visItems = std::min(16, numItems);
         float subX = menuX + menuW;
         float subY = menuY;
-        float subW = 282.0f;
+        float subW = 230.0f;
         float subH = visItems * rowH + 6.0f;
 
         brush_->SetColor(toD2D(th.panelBg));
@@ -2115,7 +2198,7 @@ void WreckageWinView::drawPresetDropdown(const ThemePalette& th) {
 }
 
 int WreckageWinView::hitTestPianoKeyMapNote(float lx, float ly) const {
-    float pmX = 26.0f, pmY = 184.0f, pmW = 376.0f, pmH = 372.0f;
+    float pmX = 26.0f, pmY = 184.0f, pmW = 376.0f, pmH = 336.0f;
     if (lx < pmX || lx > pmX + pmW || ly < pmY || ly > pmY + pmH) return -1;
 
     float wKeyW = pmW / 7.0f;
@@ -2153,9 +2236,14 @@ void WreckageWinView::rescanCategoryItems(int catIdx) {
             if (!isCurrentSelf) {
                 subDirs.emplace_back(entry.path().filename().wstring(), entry.path().wstring());
             }
-        } else if (hasExtCI(entry.path(), L".nm6") || hasExtCI(entry.path(), L".wav")) {
+        } else if (isPresetExtW(entry.path())) {
+            files.emplace_back(entry.path().stem().wstring(), entry.path().wstring());
+        }
+#if WRECKAGE_CREATOR
+        else if (hasExtCI(entry.path(), L".wav")) {
             files.emplace_back(entry.path().filename().wstring(), entry.path().wstring());
         }
+#endif
     }
     std::sort(subDirs.begin(), subDirs.end());
     std::sort(files.begin(), files.end());
@@ -2197,9 +2285,14 @@ void WreckageWinView::rescanRootDirectory() {
     for (const auto& entry : std::filesystem::directory_iterator(curPath, ec)) {
         if (entry.is_directory()) {
             subDirs.emplace_back(entry.path().filename().wstring(), entry.path().wstring());
-        } else if (hasExtCI(entry.path(), L".nm6") || hasExtCI(entry.path(), L".wav")) {
+        } else if (isPresetExtW(entry.path())) {
             hasDirectFiles = true;
         }
+#if WRECKAGE_CREATOR
+        else if (hasExtCI(entry.path(), L".wav")) {
+            hasDirectFiles = true;
+        }
+#endif
     }
     std::sort(subDirs.begin(), subDirs.end());
 
@@ -2233,7 +2326,7 @@ void WreckageWinView::stepPreset(int delta) {
     std::filesystem::path root(controller_->rootLibraryDir());
     for (auto it = std::filesystem::recursive_directory_iterator(root, std::filesystem::directory_options::skip_permission_denied, ec);
          !ec && it != std::filesystem::recursive_directory_iterator(); it.increment(ec)) {
-        if (!it->is_directory(ec) && hasExtCI(it->path(), L".nm6")) {
+        if (!it->is_directory(ec) && isPresetExtW(it->path())) {
             nm6Files.push_back(it->path());
         }
     }
@@ -2290,14 +2383,17 @@ void WreckageWinView::onDropFilePaths(const std::vector<std::wstring>& paths, LO
     int wavLoadedCount = 0;
     for (const auto& path : paths) {
         std::filesystem::path fp(path);
-        if (hasExtCI(fp, L".nm6")) {
+        if (isPresetExtW(fp)) {
             controller_->uiLoadNm6File(path);
             controller_->activePresetName() = toUtf8(fp.stem().wstring());
             break;
-        } else if (hasExtCI(fp, L".wav")) {
+        }
+#if WRECKAGE_CREATOR
+        else if (hasExtCI(fp, L".wav")) {
             controller_->uiLoadWavFile(targetSlot, path, 0);
             ++wavLoadedCount;
         }
+#endif
     }
     dropHoverSlot_ = -1;
     if (wavLoadedCount > 0) {
@@ -2346,7 +2442,7 @@ void WreckageWinView::onMouseHover(float lx, float ly) {
             }
             changed = true;
         }
-    } else if (lx >= menuX + menuW && lx <= menuX + menuW + 282.0f && ly >= menuY + 3) {
+    } else if (lx >= menuX + menuW && lx <= menuX + menuW + 230.0f && ly >= menuY + 3) {
         int numItems = static_cast<int>(browserItems_.size());
         int visItems = std::min(16, numItems);
         if (ly <= menuY + 3 + visItems * rowH) {
@@ -2458,10 +2554,16 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
         if (lx < 140 || lx > 700 || ly < 120 || ly > 610 || (lx > 635 && ly < 162)) {
             settingsOpen_ = false; InvalidateRect(hwnd_, nullptr, FALSE); return;
         }
-        if (ly >= 194 && ly <= 384 && lx >= 160 && lx <= 680) {
+        if (ly >= 166 && ly <= 188 && lx >= 564 && lx <= 680) {
+            int curTh = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamThemeIndex) * 9.0)), 0, 9);
+            controller_->uiSetDefaultTheme(curTh);
+        } else if (ly >= 194 && ly <= 384 && lx >= 160 && lx <= 680) {
             int col = std::clamp(static_cast<int>((lx - 160.0f) / 264.0f), 0, 1);
             int row = std::clamp(static_cast<int>((ly - 194.0f) / 38.0f), 0, 4);
             controller_->uiSetParam(kParamThemeIndex, (row * 2 + col) / 9.0);
+        } else if (ly >= 394 && ly <= 416 && lx >= 564 && lx <= 680) {
+            int curZ = std::clamp(static_cast<int>(std::round(controller_->getParamNormalized(kParamUiZoom) * 2.0)), 0, 2);
+            controller_->uiSetDefaultZoom(curZ);
         } else if (ly >= 422 && ly <= 456 && lx >= 160 && lx <= 680) {
             applyZoomIndex(std::clamp(static_cast<int>((lx - 160.0f) / 176.0f), 0, 2));
         } else if (ly >= 500 && ly <= 534 && lx >= 160 && lx <= 680) {
@@ -2478,16 +2580,27 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
         int visibleCats = std::min(12, std::max(1, numCats));
         float menuX = 272.0f, menuY = 58.0f, menuW = 230.0f, rowH = 26.0f;
         float footY = menuY + visibleCats * rowH + 6.0f;
-        float menuH = visibleCats * rowH + 64.0f;
+        float menuH = visibleCats * rowH + (WRECKAGE_CREATOR ? 64.0f : 38.0f);
 
         if (lx >= menuX && lx <= menuX + menuW && ly >= menuY && ly <= menuY + menuH) {
+            bool handledFooter = false;
+#if WRECKAGE_CREATOR
             if (ly >= footY && ly <= footY + 25) {
                 controller_->uiResetKit();
                 selectedRR_ = 0;
                 browserOpen_ = false;
+                handledFooter = true;
             } else if (ly >= footY + 29 && ly <= footY + 54) {
                 openRootFolderDialog();
-            } else if (numCats > 0 && ly >= menuY + 2 && ly <= menuY + 2 + visibleCats * rowH) {
+                handledFooter = true;
+            }
+#else
+            if (ly >= footY && ly <= footY + 28) {
+                openRootFolderDialog();
+                handledFooter = true;
+            }
+#endif
+            if (!handledFooter && numCats > 0 && ly >= menuY + 2 && ly <= menuY + 2 + visibleCats * rowH) {
                 int idx = browserCatScroll_ + static_cast<int>((ly - (menuY + 2.0f)) / rowH);
                 if (idx >= 0 && idx < numCats) {
                     if (browserCategories_[static_cast<size_t>(idx)] == L"<- BACK") {
@@ -2510,7 +2623,7 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
         if (numCats > 0 && !browserItems_.empty()) {
             int numItems = static_cast<int>(browserItems_.size());
             int visItems = std::min(16, numItems);
-            float subX = menuX + menuW, subY = menuY, subW = 282.0f, subH = visItems * rowH + 6.0f;
+            float subX = menuX + menuW, subY = menuY, subW = 230.0f, subH = visItems * rowH + 6.0f;
             if (lx >= subX && lx <= subX + subW && ly >= subY && ly <= subY + subH) {
                 int idx = browserItemScroll_ + static_cast<int>((ly - (subY + 3.0f)) / rowH);
                 if (idx >= 0 && idx < numItems && idx < static_cast<int>(browserItemPaths_.size())) {
@@ -2519,7 +2632,7 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
                         rescanRootDirectory();
                     } else {
                         std::filesystem::path base(browserItemPaths_[static_cast<size_t>(idx)]);
-                        if (hasExtCI(base, L".nm6")) {
+                        if (isPresetExtW(base)) {
                             controller_->uiLoadNm6File(base.wstring());
                             controller_->activePresetName() = toUtf8(base.stem().wstring());
                             browserOpen_ = false;
@@ -2546,7 +2659,9 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
         if (lx >= 272 && lx < 486) { rescanRootDirectory(); browserOpen_ = true; InvalidateRect(hwnd_, nullptr, FALSE); return; }
         if (lx >= 486 && lx < 508) { stepPreset(-1); return; }
         if (lx >= 508 && lx <= 530) { stepPreset(1); return; }
+        #if WRECKAGE_CREATOR
         if (lx >= 536 && lx <= 576) { openExportNm6Dialog(false); return; }
+#endif
         if (lx >= 580 && lx <= 612) {
             bool cur = controller_->getParamNormalized(kParamLockFx) >= 0.5;
             controller_->uiSetParam(kParamLockFx, cur ? 0.0 : 1.0);
@@ -2558,9 +2673,13 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
         return;
     }
 
-    // 4 Tabs (y:68..106)
+    // Tabs (y:68..106)
     if (ly >= 68 && ly < 106) {
+#if WRECKAGE_CREATOR
         activeTab_ = std::clamp(static_cast<int>(lx / 210.0f), 0, 3);
+#else
+        activeTab_ = 1 + std::clamp(static_cast<int>(lx / 280.0f), 0, 2);
+#endif
         InvalidateRect(hwnd_, nullptr, FALSE);
         return;
     }
@@ -2640,6 +2759,19 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
             float vel = std::clamp(0.22f + ((ly - 184.0f) / 372.0f) * 0.78f, 0.18f, 1.0f);
             controller_->uiSelectSlot(selectedSlot_, selectedVelLayer_);
             controller_->uiTriggerNote(note, vel, true);
+        } else if (lx >= 26 && lx <= 402 && ly >= 528 && ly <= 558) {
+            const auto& curSl = controller_->slotMirror(selectedSlot_);
+            if (lx <= 210) {
+                if (curSl.hasAnySample() && curSl.linkedSourceSlot < 0) {
+                    linkSourceSlot_ = (linkSourceSlot_ == selectedSlot_) ? -1 : selectedSlot_;
+                }
+            } else if (lx >= 218) {
+                if (curSl.linkedSourceSlot >= 0) {
+                    controller_->uiUnlinkSlot(selectedSlot_);
+                } else if (linkSourceSlot_ >= 0 && linkSourceSlot_ != selectedSlot_) {
+                    controller_->uiLinkSlot(selectedSlot_, linkSourceSlot_);
+                }
+            }
         } else if (lx >= 16 && lx <= 412 && ly >= 568 && ly <= 610) {
             if (lx >= 26 && lx <= 116) { openLoadWavDialog(); return; }
             else if (lx >= 122 && lx <= 212) { openExportNm6Dialog(true); return; }
@@ -2744,13 +2876,24 @@ void WreckageWinView::onMouseDown(float lx, float ly) {
                 };
                 int hitSlot = -1;
                 float bestDist2 = 24.0f * 24.0f;
-                for (int i = 0; i < 12; ++i) {
-                    int sIdx = activeBank_ * 12 + i;
-                    const auto& sl = controller_->slotMirror(sIdx);
-                    if (!sl.hasAnySample()) continue;
-                    float px, py; stageToScreen(sl.stageX, sl.stageY, px, py);
-                    float d2 = (px - lx) * (px - lx) + (py - ly) * (py - ly);
-                    if (d2 <= bestDist2) { bestDist2 = d2; hitSlot = sIdx; }
+                // Prioritize currently selected dot when multiple drums share the exact same (X, Y) spot!
+                if (selectedSlot_ >= activeBank_ * 12 && selectedSlot_ < (activeBank_ + 1) * 12) {
+                    const auto& selSl = controller_->slotMirror(selectedSlot_);
+                    if (selSl.hasAnySample()) {
+                        float spx, spy; stageToScreen(selSl.stageX, selSl.stageY, spx, spy);
+                        float sd2 = (spx - lx) * (spx - lx) + (spy - ly) * (spy - ly);
+                        if (sd2 <= bestDist2) { hitSlot = selectedSlot_; bestDist2 = sd2; }
+                    }
+                }
+                if (hitSlot < 0) {
+                    for (int i = 0; i < 12; ++i) {
+                        int sIdx = activeBank_ * 12 + i;
+                        const auto& sl = controller_->slotMirror(sIdx);
+                        if (!sl.hasAnySample()) continue;
+                        float px, py; stageToScreen(sl.stageX, sl.stageY, px, py);
+                        float d2 = (px - lx) * (px - lx) + (py - ly) * (py - ly);
+                        if (d2 < bestDist2) { bestDist2 = d2; hitSlot = sIdx; }
+                    }
                 }
                 if (hitSlot >= 0) {
                     selectedSlot_ = hitSlot;

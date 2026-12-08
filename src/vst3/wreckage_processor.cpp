@@ -261,7 +261,7 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer s(state, kLittleEndian);
     int32 ver = 0;
-    if (!s.readInt32(ver) || (ver < 6 || ver > 11)) return kResultFalse;
+    if (!s.readInt32(ver) || (ver < 6 || ver > 12)) return kResultFalse;
 
     auto& p = engine_.params();
     auto& fx = p.fx;
@@ -333,6 +333,12 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
                     s.readFloat(sl.decayMs);
                     s.readFloat(sl.releaseMs);
                     int32 cg11 = 0; s.readInt32(cg11); sl.chokeGroup = std::clamp<int>(cg11, 0, 4);
+                    if (ver >= 12) {
+                        int32 lk12 = -1; s.readInt32(lk12);
+                        sl.linkedSourceSlot = (lk12 >= 0 && lk12 < kTotalSlots && lk12 != i) ? lk12 : -1;
+                    } else {
+                        sl.linkedSourceSlot = -1;
+                    }
                 } else {
                     s.readFloat(sl.decayMs);
                     sl.releaseMs = 4000.0f;
@@ -428,7 +434,7 @@ tresult PLUGIN_API WreckageProcessor::setState(IBStream* state) {
 tresult PLUGIN_API WreckageProcessor::getState(IBStream* state) {
     if (!state) return kResultFalse;
     IBStreamer s(state, kLittleEndian);
-    s.writeInt32(11);
+    s.writeInt32(12);
 
     const auto& p = engine_.params();
     const auto& fx = p.fx;
@@ -479,6 +485,7 @@ tresult PLUGIN_API WreckageProcessor::getState(IBStream* state) {
         s.writeFloat(sl.decayMs);
         s.writeFloat(sl.releaseMs);
         s.writeInt32(sl.chokeGroup);
+        s.writeInt32(sl.linkedSourceSlot);
         s.writeInt8(sl.fakeRR ? 1 : 0);
         s.writeInt8(sl.fakeVel ? 1 : 0);
         s.writeInt8(sl.reverse ? 1 : 0);
@@ -567,9 +574,11 @@ void WreckageProcessor::broadcastSlotSummaryToUi(int slotIdx) {
         attrs->setFloat("decayNorm", static_cast<double>(decayMsToNorm(sl.decayMs)));
         attrs->setFloat("releaseNorm", static_cast<double>(releaseMsToNorm(sl.releaseMs)));
         attrs->setInt("chokeGroup", sl.chokeGroup);
-        attrs->setInt("activeVelLayers", sl.activeVelLayerCount());
+        attrs->setInt("linkedSrc", sl.linkedSourceSlot);
+        const auto& srcSl = engine_.slot(engine_.resolveSampleSourceSlot(slotIdx));
+        attrs->setInt("activeVelLayers", srcSl.activeVelLayerCount());
         int counts[kMaxVelLayers] = {0};
-        for (int vl = 0; vl < kMaxVelLayers; ++vl) counts[vl] = sl.rrCountInLayer(vl);
+        for (int vl = 0; vl < kMaxVelLayers; ++vl) counts[vl] = srcSl.rrCountInLayer(vl);
         attrs->setBinary("rrCounts", counts, static_cast<uint32>(sizeof(counts)));
         attrs->setBinary("perfCfg", &sl.perf, static_cast<uint32>(sizeof(SlotPerfConfig)));
         attrs->setBinary("nameUtf8", sl.name.data(), static_cast<uint32>(sl.name.size()));
@@ -579,7 +588,7 @@ void WreckageProcessor::broadcastSlotSummaryToUi(int slotIdx) {
 }
 
 void WreckageProcessor::broadcastWaveDataToUi(int slotIdx, int velLayerIdx, int rrIdx, bool focus) {
-    const auto& sl = engine_.slot(slotIdx);
+    const auto& sl = engine_.slot(engine_.resolveSampleSourceSlot(slotIdx));
     int vl = std::clamp(velLayerIdx, 0, kMaxVelLayers - 1);
     const auto& rrs = sl.velLayers[vl].rrs;
     if (rrIdx < 0 || rrIdx >= static_cast<int>(rrs.size())) return;
@@ -761,7 +770,27 @@ tresult PLUGIN_API WreckageProcessor::notify(IMessage* message) {
     if (strcmp(id, "ClearSlot") == 0) {
         int64 sl = 0; attrs->getInt("slot", sl);
         engine_.clearSlot(static_cast<int>(sl));
-        broadcastSlotSummaryToUi(static_cast<int>(sl));
+        for (int i = 0; i < kTotalSlots; ++i) broadcastSlotSummaryToUi(i);
+        broadcastTelemetryToUi();
+        return kResultOk;
+    }
+    if (strcmp(id, "LinkSlot") == 0) {
+        int64 sl = 0, src = -1;
+        attrs->getInt("slot", sl); attrs->getInt("srcSlot", src);
+        int sIdx = static_cast<int>(sl);
+        if (engine_.linkSlotToSource(sIdx, static_cast<int>(src))) {
+            broadcastSlotSummaryToUi(sIdx);
+            int nr = engine_.slot(engine_.resolveSampleSourceSlot(sIdx)).rrCountInLayer(0);
+            for (int r = 0; r < nr; ++r) broadcastWaveDataToUi(sIdx, 0, r);
+            broadcastTelemetryToUi();
+        }
+        return kResultOk;
+    }
+    if (strcmp(id, "UnlinkSlot") == 0) {
+        int64 sl = 0; attrs->getInt("slot", sl);
+        int sIdx = static_cast<int>(sl);
+        engine_.unlinkSlot(sIdx);
+        broadcastSlotSummaryToUi(sIdx);
         broadcastTelemetryToUi();
         return kResultOk;
     }
